@@ -486,8 +486,39 @@ def _require_plan_sources(lock, dependencies, materialization):
             raise ValueError(f"proof-plan source binding is stale: {key}")
 
 
+def _is_cut_with_excluded_descendants(plan, materialization):
+    return (
+        plan.get("checkpoint") == "cut-proof"
+        and (materialization or {}).get("kind") == "proof-plan"
+        and any(
+            f"excluded:{name}" in plan["canonicalInputLock"]
+            for name in ("bmap", "tracks", "animation")
+        )
+    )
+
+
+def _require_excluded_cut_review(workspace, plan, review, materialization):
+    _require_native_plan_binding(materialization, plan)
+    output = materialization["output"]
+    expected = require_native_cut_materialization(
+        workspace, materialization, Path(output["locator"])
+    )
+    candidate = review["candidate"]
+    if candidate["sha256"] != expected["cutOutput"] or any(
+        candidate["dependencies"].get(key) != value for key, value in expected.items()
+    ):
+        raise ValueError("review native cut dependencies differ from materialization")
+    _require_plan_sources(
+        plan["canonicalInputLock"], candidate["dependencies"], materialization
+    )
+
+
 def _require_plan_current_inputs(workspace, plan, review, materialization):
     from .sound_proof import require_current_word_sound
+
+    if _is_cut_with_excluded_descendants(plan, materialization):
+        _require_excluded_cut_review(workspace, plan, review, materialization)
+        return
 
     dependencies = review["candidate"]["dependencies"]
     lock = plan["canonicalInputLock"]

@@ -9,6 +9,7 @@ from avo.timeline.approval_service import (
     require_candidate_regression,
     require_native_cut_materialization,
 )
+from avo.timeline.cmap_service import CMapService
 from avo.timeline.contracts import content_hash, file_fingerprint
 from avo.timeline.materialize import (
     canonical_proof_media_inputs,
@@ -17,7 +18,7 @@ from avo.timeline.materialize import (
 )
 from avo.timeline.proof_plan import ProofPlanCompiler, ProofPlanError
 from avo.timeline.store import atomic_write_json
-from test_initial_cut_proof_plan import setup_cut
+from test_initial_cut_proof_plan import build_request, setup_cut
 
 
 class Renderer:
@@ -30,8 +31,65 @@ class Renderer:
         return {"output": file_fingerprint(output), "graphHash": "a" * 64}
 
 
-def native_materialization(tmp_path):
-    workspace, request, contract, _ = setup_cut(tmp_path)
+def _revised_request_with_stale_bmap(workspace, source):
+    workspace.authority = "canonical"
+    cmap = workspace.store("cmap")
+    index = cmap.load_index()
+    old_cut = cmap.revision(index["headRevisionId"])
+    bmap = workspace.store("bmap")
+    bmap.append_revision(
+        snapshot={},
+        dependencies=[
+            {
+                "artifactType": "cmap",
+                "artifactId": index["artifactId"],
+                "revisionId": old_cut["revisionId"],
+                "contentSha256": old_cut["contentHash"],
+            }
+        ],
+        actor="test",
+        reason="map based on the original cut",
+    )
+    clock = {"num": 1, "den": 1000}
+    request = build_request(
+        workspace,
+        {
+            "syncRef": CMapService(workspace)._sync_basis(),
+            "sources": [
+                {
+                    "sourceId": "camera",
+                    "fingerprint": file_fingerprint(source),
+                    "streamMetadata": {
+                        "videoStreamIndex": 0,
+                        "audioSelection": {
+                            "streamIndex": 2,
+                            "sourceSampleRate": 48000,
+                            "sourceLayout": "stereo",
+                            "channels": [0],
+                            "outputLayout": "dual-mono",
+                        },
+                    },
+                }
+            ],
+            "segments": [
+                {
+                    "segmentId": "segment-1",
+                    "sourceId": "camera",
+                    "in": {"ticks": 0, "timebase": clock},
+                    "out": {"ticks": 2000, "timebase": clock},
+                }
+            ],
+        },
+    )
+    bmap.set_active_state("stale", reason="the source cut changed")
+    request["validationPlan"]["microproof"] = [
+        {"startFrame": 0, "endFrameExclusive": 60}
+    ]
+    return request
+
+
+def native_materialization(tmp_path, *, stale_bmap=False):
+    workspace, request, contract, source = setup_cut(tmp_path)
     sync = workspace.store("sync-map")
     revision = sync.revision(sync.load_index()["headRevisionId"])
     sync.record_decision(
@@ -46,6 +104,8 @@ def native_materialization(tmp_path):
         reason="verified fixture",
         evidence_bundle_hash="a" * 64,
     )
+    if stale_bmap:
+        request = _revised_request_with_stale_bmap(workspace, source)
     compiler = ProofPlanCompiler(workspace)
     plan = compiler.compile(request, regression_contract=contract)
     inputs = canonical_proof_media_inputs(workspace, plan)
@@ -81,6 +141,22 @@ def test_native_cut_has_exact_cli_and_approval_dependencies_without_later_maps(
     assert lock["cmapRevisionHash"] == revision["contentHash"]
     for name in ("bmap", "tracks", "animation"):
         assert workspace.store(name).load_index()["headRevisionId"] is None
+
+
+def test_native_cut_approval_rechecks_excluded_bmap_state(tmp_path):
+    workspace, plan, record, _ = native_materialization(tmp_path, stale_bmap=True)
+    assert "excluded:bmap" in plan["canonicalInputLock"]
+    assert "absent:bmap" not in plan["canonicalInputLock"]
+    dependencies = native_cut_dependencies(record)
+    cmap = workspace.store("cmap")
+    revision = cmap.revision(cmap.load_index()["headRevisionId"])
+    lock = _decision_materialization_lock(workspace, record, revision, dependencies)
+    assert lock["cmapRevisionHash"] == revision["contentHash"]
+
+    bmap = workspace.store("bmap")
+    bmap.set_active_state("stale", reason="another change to the excluded index")
+    with pytest.raises(ProofPlanError, match="bmap"):
+        _decision_materialization_lock(workspace, record, revision, dependencies)
 
 
 @pytest.mark.parametrize(
@@ -246,6 +322,66 @@ def test_native_cut_regression_accepts_its_source_alias_lock(tmp_path, monkeypat
         )
         == expected
     )
+
+
+def test_cut_regression_rechecks_native_evidence_before_excluding_stale_maps(
+    monkeypatch,
+):
+    from avo.timeline import approval_service
+
+    class Workspace:
+        def active_dependency_snapshot(self):
+            pytest.fail("cut regression must not require its excluded descendants")
+
+    lock = {"excluded:tracks": "1" * 64, "source:camera": "2" * 64}
+    plan = {
+        "checkpoint": "cut-proof",
+        "canonicalInputLock": lock,
+        "proofPlanHash": "3" * 64,
+    }
+    materialization = {
+        "kind": "proof-plan",
+        "checkpoint": "cut-proof",
+        "canonicalInputLock": lock,
+        "proofPlanHash": plan["proofPlanHash"],
+        "output": {"locator": "/exact-cut.mp4", "sha256": "4" * 64},
+    }
+    workspace = Workspace()
+    expected = {"cmap": "5" * 64, "cutOutput": "4" * 64, "raw": "6" * 64}
+    calls = []
+    monkeypatch.setattr(
+        approval_service,
+        "_require_native_plan_binding",
+        lambda record, current: calls.append(("plan", record, current)),
+    )
+
+    def recheck_native_record(ws, record, path):
+        assert ws is workspace
+        assert record == materialization
+        assert path.name == "exact-cut.mp4"
+        calls.append(("evidence", ws, record, path))
+        return expected
+
+    monkeypatch.setattr(
+        approval_service,
+        "require_native_cut_materialization",
+        recheck_native_record,
+    )
+    monkeypatch.setattr(
+        approval_service, "native_proof_dependencies", lambda _: expected
+    )
+    review = {
+        "candidate": {"sha256": expected["cutOutput"], "dependencies": dict(expected)}
+    }
+    approval_service._require_plan_current_inputs(
+        workspace, plan, review, materialization
+    )
+    assert [call[0] for call in calls] == ["plan", "evidence"]
+    review["candidate"]["dependencies"]["cmap"] = "0" * 64
+    with pytest.raises(ValueError, match="cut dependencies"):
+        approval_service._require_plan_current_inputs(
+            workspace, plan, review, materialization
+        )
 
 
 @pytest.mark.parametrize("damage", ["raw-review", "source-review", "source-lock"])

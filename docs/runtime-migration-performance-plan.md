@@ -1,5 +1,7 @@
 # AVO performance research: measured baseline and migration plan
 
+Current priority order: [2026-11-23 hybrid Rust reassessment](hybrid-rust-migration-priorities.md) includes new features, fresh preflight/camera/metadata measurements and updated native-trial sequencing. The values below retain the original 2026-10-30 baseline; use current matched comparisons when deciding what to migrate next.
+
 Follow-up: [measured Rust/Go/C candidate results](runtime-migration-candidate-results.md) now add actual native prototypes, complete accounting/CLI comparisons, regressions, and an encoded-proof comparison. The tables below retain the earlier baseline/planning evidence; use matched comparisons in the follow-up for candidate gains.
 
 Measured and researched 2026-10-30. Priority: performance. First implementation: hybrid quality checking, before migrating product code.

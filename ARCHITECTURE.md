@@ -837,6 +837,11 @@ Canonical authority flows manifest/source snapshot → logical Animation + Track
 
 The existing FFmpeg ProofPlan path handles generated-clip and overlay-video. It freezes receipt, lock, frame range, placement and stable z-order; partial proofs retain the original local-frame phase across cuts. Original source audio keeps its canonical graph and envelope. Unsupported mixing/event envelopes fail before output. Explicit FFV1/PCM Matroska conformance uses this same graph for exact decoded pixel and sample checks; normal delivery encoding stays separately checked. Reconstruction retains the complete declared source/dependency/receipt/lock closure and can remove only regenerable output under existing cleanup authority.
 
+Sequential raw-source CMaps may declare renderOutput with a positive picture
+canvas and exact frame rate. It is distinct from imported importOutput and
+cannot coexist with import authority. HyperFrames binds this raw canvas through
+the existing canonical CMap hash; missing or mismatched clocks remain blocked.
+
 Canonical HyperFrames instances use source-only component registrations referenced
 by logical Tracks generators and Animation components. The binding service derives
 the exact BMap cue, canonical canvas placement, original-media closure and all five
@@ -917,6 +922,14 @@ ProofPlan source aliases and their aggregate raw hash. Legacy assembly
 `rawFingerprints` retain their separate compatibility path. Neither format skips
 current-input, source-byte, graph or microproof validation. Coverage includes
 native cut regression approval and rejection of altered source bytes and locks.
+
+After a CMap revision, a native source-only cut proof can proceed while its old
+BMap, Tracks and Animation are stale. The compiler records a distinct index
+hash for each stale descendant that the cut does not use. It checks that
+lineage belongs to an earlier CMap, validates the current raw picture and
+source-backed audio graph, and rechecks these locks at review. Existing valid
+maps and genuinely absent maps retain their existing checks. Later proofs
+continue to require valid current maps and their exact media.
 
 Checkpoint QC retains every required visual/cue window while optionally exposing
 separate `requiredTranscriptionWindows` from its original cut-risk and join
@@ -1990,3 +2003,18 @@ independent stage on every admission; retained materialization hashes remain
 unconditional. This adds no negative-evidence cache or source-identity shortcut.
 The three HyperFrames generator implementations and their existing bindings are
 unchanged. See [generated-media admission](docs/generated-media-admission.md).
+
+
+### Source-scoped dialogue noise reduction
+
+Canonical Tracks source-mix adjustments may carry the existing bounded
+dialogueNoiseReductionPolicy alongside gain and ceiling deltas. Source identity,
+placement, stream and centered channel routing are validated before compilation;
+compiled policies are checked again during preflight and native audio admission.
+The continuous mixer applies adaptive FFT cleanup once per complete retained
+microphone node before gain, limiting and fades, compensating its 1,200-sample
+buffering delay before any audition crop. Music, SFX and ambience nodes reject
+this policy. Placed execution reports the applied policies rather than an empty
+restoration record. Existing gain-only records and public commands are unchanged.
+Unit and FFmpeg regression tests cover exact policy application, unauthorized
+routing, continuous-window equivalence, EOF length and unaffected background audio.

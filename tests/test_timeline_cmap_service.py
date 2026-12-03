@@ -179,3 +179,65 @@ def test_author_survives_editlog_hook_failure(
     )
     for kind in ("bmap", "tracks", "animation", "sync-map"):
         assert after[kind] == before[kind]
+
+
+def test_raw_render_output_is_schema_valid_and_diffed(tmp_path):
+    ws = workspace(tmp_path)
+    raw = ws.raw_dir / "raw.bin"
+    raw.write_bytes(b"raw")
+    service = CMapService(ws)
+    value = snapshot(raw)
+    value["renderOutput"] = {
+        "width": 1280,
+        "height": 720,
+        "frameRate": {"num": 30, "den": 1},
+    }
+    service.author(value, actor="agent", reason="Declare raw canvas")
+    value["renderOutput"]["width"] = 1920
+    second = service.author(value, actor="agent", reason="Revise raw canvas")
+    assert any(
+        change["target"]["stableId"] == "renderOutput" for change in second["diff"]
+    )
+
+
+@pytest.mark.parametrize("fault", ["width", "height", "num", "den", "unknown"])
+def test_raw_render_output_rejects_invalid_geometry(tmp_path, fault):
+    from avo.timeline.contracts import ContractError, validate_document
+
+    raw = tmp_path / "raw.bin"
+    raw.write_bytes(b"raw")
+    value = snapshot(raw)
+    output = {"width": 1280, "height": 720, "frameRate": {"num": 30, "den": 1}}
+    value["renderOutput"] = output
+    if fault in ("width", "height"):
+        output[fault] = 0
+    elif fault in ("num", "den"):
+        output["frameRate"][fault] = 0
+    else:
+        output["invented"] = True
+    with pytest.raises(ContractError):
+        validate_document(value, "avo.cmap.schema.json#/$defs/cmapSnapshot")
+
+
+def test_raw_render_output_cannot_invent_import_authority(tmp_path):
+    from avo.timeline.contracts import ContractError, validate_document
+
+    raw = tmp_path / "raw.bin"
+    raw.write_bytes(b"raw")
+    value = snapshot(raw)
+    value["renderOutput"] = {
+        "width": 1280,
+        "height": 720,
+        "frameRate": {"num": 30, "den": 1},
+    }
+    value["importOutput"] = {
+        **value["renderOutput"],
+        "audioSampleRate": 48000,
+        "channelLayout": "stereo",
+        "displayOrigin": None,
+    }
+    with pytest.raises(ContractError):
+        validate_document(value, "avo.cmap.schema.json#/$defs/cmapSnapshot")
+    del value["renderOutput"]
+    with pytest.raises(ContractError):
+        validate_document(value, "avo.cmap.schema.json#/$defs/cmapSnapshot")

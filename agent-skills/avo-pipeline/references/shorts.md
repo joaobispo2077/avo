@@ -88,6 +88,14 @@ review, and delivery parameters; HyperFrames stays internal.
 
 Load [`guidelines-shorts.md`](guidelines-shorts.md) checklist. Record in project notes or `avo.project.json`:
 
+For an established provider, read its declared `brand.design` and the relevant
+Shorts learndowns before selecting a layout. Ground the proposal in representative
+frames from approved or published provider Shorts when available, and list the
+references in the review plan. Apply the provider's explicit layout exclusions
+before choosing renderer defaults. For a horizontal master, show how a typical
+talking-head scene and a typical gameplay/evidence scene fill the vertical canvas
+and where captions sit before committing to the batch layout.
+
 **HyperFrames motion (phase 3):** when not `--skip-motion`, load [`short-form-knowledge.md`](short-form-knowledge.md) before authoring 9:16 overlay slots — scaffold, face-mode, edited-time sync.
 
 | Field | Values |

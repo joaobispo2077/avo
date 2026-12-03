@@ -280,7 +280,11 @@ def write_immutable_json(path: Path, value: Any) -> Path:
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temp, path)
+            if os.name == "nt":
+                # Windows rename is atomic and fails if the target already exists.
+                os.rename(temp, path)
+            else:
+                os.link(temp, path)
         except FileExistsError:
             try:
                 existing = path.read_text(encoding="utf-8")

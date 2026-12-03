@@ -746,6 +746,20 @@ def _validated_absent_tracks(workspace: Any, proof_plan: dict[str, Any]) -> bool
     return False
 
 
+def _resolve_cut_without_tracks(workspace, proof_plan, required, inputs) -> bool:
+    from .proof_plan import ProofPlanCompiler
+
+    excluded = ProofPlanCompiler(workspace).require_excluded_cut_descendant(
+        proof_plan, "tracks"
+    )
+    if not excluded and not _validated_absent_tracks(workspace, proof_plan):
+        return False
+    _require_original_only_plan(proof_plan)
+    if excluded:
+        _resolve_tracks_audio_inputs(workspace, proof_plan, {}, required, inputs)
+    return True
+
+
 def _required_proof_sources(proof_plan: dict[str, Any]) -> set[str]:
     return {
         key.removeprefix("source:")
@@ -996,8 +1010,7 @@ def canonical_proof_media_inputs(
                 "mediaClass": str(source.get("mediaClass") or "source"),
                 "ancestry": deepcopy(source.get("ancestry") or []),
             }
-    if _validated_absent_tracks(workspace, proof_plan):
-        _require_original_only_plan(proof_plan)
+    if _resolve_cut_without_tracks(workspace, proof_plan, required, inputs):
         return inputs
     tracks_index = workspace.require_active("tracks")
     tracks = workspace.store("tracks").revision(tracks_index["headRevisionId"])
