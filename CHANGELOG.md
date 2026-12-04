@@ -1,3 +1,22 @@
+# [1.25.0](https://github.com/joaobispo2077/avo/compare/v1.24.0...v1.25.0) (2026-12-04)
+
+
+### Bug Fixes
+
+* **artcraft:** bound operator return inspection ([84981e9](https://github.com/joaobispo2077/avo/commit/84981e919777226c94b958e42aab21f5fdffa94f))
+* **artcraft:** bound recovery file reads ([d57abc0](https://github.com/joaobispo2077/avo/commit/d57abc01d793d02423b954432b92860be8891ca7))
+* **artcraft:** enforce operator file budgets ([480b497](https://github.com/joaobispo2077/avo/commit/480b497176645f412fb46fa5e0afd2c0461ced03))
+* **ci:** keep immutable writes within complexity limit ([71a1890](https://github.com/joaobispo2077/avo/commit/71a18900c38d03240f0a11f70543ea3082908ce7))
+* **artcraft:** preflight handoff byte budgets ([dbfe2b7](https://github.com/joaobispo2077/avo/commit/dbfe2b7ddf9155d0659c137174fb0914c5fe06af))
+* **proof:** resume verified windows and native Watch passes ([3c584b5](https://github.com/joaobispo2077/avo/commit/3c584b5e68a2dd908a128bba7d8e7e913a0f7639))
+* **proof:** retain verified local review after same-plan repair ([d63f7c5](https://github.com/joaobispo2077/avo/commit/d63f7c55ee5ecad6b89bded6d5c613c32c1d4ad5))
+* **deps:** update cross-spawn to the patched release ([fb00040](https://github.com/joaobispo2077/avo/commit/fb00040a33dbf19a920e7c6e168551daebc0e53f))
+
+
+### Features
+
+* **avo:** extend canonical editing workflows ([11558cb](https://github.com/joaobispo2077/avo/commit/11558cb0b9abb6d2c7ccae6ddbbf5a5620945e02))
+
 # [1.24.0](https://github.com/joaobispo2077/avo/compare/v1.23.0...v1.24.0) (2026-11-27)
 
 
