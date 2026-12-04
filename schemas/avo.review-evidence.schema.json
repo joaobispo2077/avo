@@ -354,6 +354,26 @@
             "artifact": { "$ref": "#/$defs/artifact" }
           }
         },
+        "checkpointRecovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "replayedProbe": { "type": "boolean" },
+            "replayedPasses": { "type": "integer", "minimum": 0 },
+            "newPasses": { "type": "integer", "minimum": 0 },
+            "newRequests": { "type": "integer", "minimum": 0 },
+            "unknownTokenRequests": { "type": "integer", "minimum": 0 },
+            "newReportedTokens": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "prompt_tokens": { "type": "integer", "minimum": 0 },
+                "completion_tokens": { "type": "integer", "minimum": 0 },
+                "total_tokens": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
         "disposition": {
           "enum": ["pass", "fail", "blocked", "not-applicable"]
         }

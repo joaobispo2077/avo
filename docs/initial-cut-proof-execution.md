@@ -67,3 +67,22 @@ the returned immutable gate. The microproof gate establishes execution and
 coverage, not an editorial or listening approval. Review the exact candidate
 with transcription, Watch, continuous inspection and listening before requesting
 human approval. Neither previous proofs nor delivery exports are input media.
+
+## Resume after a failure
+
+Retry the same `avo proof microproof` invocation with the same active request
+and compiled plan. Resume has no minimum timeline length. Successfully verified windows in completed batches are
+retained. The retry verifies the retained files, renders missing or failed
+windows, and runs the required final source and gate checks. Work interrupted
+before its batch passes its exact closing checks is not certified. A changed
+plan, request or relevant runtime starts fresh checkpoint work.
+
+When reviewing the same exact candidate through the native structured Watch
+endpoint, validated passes and the verified capability probe can be reused.
+The report distinguishes new and reused requests and reports provider usage
+only when available. If a paid request may have reached the endpoint without
+a verifiable response, Watch blocks another automatic call and identifies
+the unresolved dispatch. Inspect the matching request before deciding how
+to proceed. A changed candidate still requires its own review under this
+implementation. Existing final QC, source provenance and creator approval
+are unchanged.

@@ -10,7 +10,9 @@ from typing import Any
 
 from .contracts import content_hash, dependency_lock_hash, file_fingerprint
 from .editing_craft_qc import attach_craft_report
+from .lifecycle import LifecycleError
 from .ports import ToolError
+from .proof_checkpoints import proof_request_scope
 from .review import (
     EVIDENCE_PROFILES,
     aggregate_watch_passes,
@@ -358,6 +360,25 @@ def _safe_fix_basis_current(workspace, candidate, identity, canonical_basis):
         return False
 
 
+def _frozen_watch_request_scope(workspace):
+    try:
+        return proof_request_scope(workspace)
+    except LifecycleError as exc:
+        raise ToolError("WATCH_REQUEST_INVALID", str(exc)) from exc
+
+
+def _tool_error_recovery(error):
+    recovery = getattr(error, "checkpoint_recovery", None)
+    return {"checkpointRecovery": recovery} if isinstance(recovery, dict) else {}
+
+
+def _require_watch_request_current(workspace, scope, phase):
+    if _frozen_watch_request_scope(workspace) != scope:
+        raise ToolError(
+            "WATCH_REQUEST_CHANGED", f"review request changed {phase} Watch"
+        )
+
+
 def _normalized_watch_status(watch: dict[str, Any]) -> str:
     status = str(watch.get("status") or "pass")
     if status == "needs-human-judgment":
@@ -375,6 +396,7 @@ def _watch_extra(watch: dict[str, Any]) -> dict[str, Any]:
         "promptSha256",
         "attempts",
         "visionCoverageManifest",
+        "checkpointRecovery",
         "disposition",
     )
     extra = {key: watch[key] for key in fields if key in watch}
@@ -653,6 +675,7 @@ class ReviewRunner:
                         "status": "error",
                         "runAt": self.clock(),
                         "error": error.to_dict(),
+                        **_tool_error_recovery(error),
                     }
                 )
                 if not error.retryable or number == self.max_tool_attempts:
@@ -895,6 +918,7 @@ class ReviewRunner:
         current_revision_hashes: dict[str, str] | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         identity = candidate_identity(candidate, dependencies, render_profile)
+        request_scope = _frozen_watch_request_scope(self.workspace)
         lock_hash = dependency_lock_hash(identity["dependencies"])
         qc = self._call(
             "deterministic-qc",
@@ -942,6 +966,7 @@ class ReviewRunner:
                 transcript["status"] = boundary_review["status"]
         policy_payload, policy_context = _watch_policy_values(self.watch_policy)
         model_pin = _understand_model_pin(self.workspace)
+        _require_watch_request_current(self.workspace, request_scope, "before")
         watch = self._call(
             "watch",
             lambda: self.watch.review(
@@ -958,7 +983,9 @@ class ReviewRunner:
                 model_pin=model_pin or None,
                 contract_context={
                     "candidateIdentityHash": identity["identityHash"],
+                    "candidateSha256": identity["sha256"],
                     "dependencies": identity["dependencies"],
+                    "requestScope": request_scope,
                 },
                 root=getattr(self.watch_policy, "working_directory", None),
                 artifact_dir=self.review_root
@@ -968,6 +995,7 @@ class ReviewRunner:
             ),
             attempts,
         )
+        _require_watch_request_current(self.workspace, request_scope, "during")
         evidence = self._qc_evidence(qc, identity, lock_hash, review_windows)
         evidence.append(
             self._transcript_evidence(

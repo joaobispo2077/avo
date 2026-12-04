@@ -139,6 +139,33 @@ raw-file reads without changing media selection, processing, or approval rules.
 Regression coverage: `tests/test_proof_input_revalidation.py` and the FFmpeg and
 code-drawn executor integration suites.
 
+## Recoverable exact proof and reviewer checkpoints
+
+Native microproof execution records fingerprinted window results in the
+project timeline directory. The key binds the frozen plan, source preflight,
+run/request identifiers, renderer identity and required window. A bounded
+group settles only after the existing fresh dependency guard. A resumed
+batch verifies retained encoded outputs and still requires full planned
+coverage and fresh final gates. Resumable gates carry their request scope;
+older fixed-window gates remain readable. Candidate approval remains exact
+and does not authorize reuse of earlier proof media as input.
+
+The native structured Watch endpoint stores content-addressed receipts for
+the exact candidate, review request/contract, capability probe and bounded
+paid pass. Per-unit fences prevent duplicate execution. A successful prior
+probe or pass is verified and reused; an ambiguous billable dispatch cannot
+be repeated automatically. Fresh decode and exact input validation still
+apply. Metered response usage is distinct from local revalidation and
+unknown usage. Reporting is not approval. A new candidate or a changed
+contract does not inherit old Watch pass results. Operator-managed legacy
+Watch and cross-candidate local measurement reuse remain outside this
+qualified recovery scope.
+
+CLI/runtime adapters supply identity through existing ports. The timeline
+checkpoint store does not import adapters, does not implement a second
+scheduler and never serves as source media. Focused coverage lives in the
+proof checkpoint, microproof batch guard and native Watch checkpoint tests.
+
 ## Cutting evidence validation
 
 Nested original-source ranges are validated once per distinct canonical JSON

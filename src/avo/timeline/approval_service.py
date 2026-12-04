@@ -183,6 +183,7 @@ def native_proof_dependencies(materialization: dict[str, Any]) -> dict[str, str]
 
 def _require_native_proof_gate(workspace, materialization, plan):
     from .materialize import (
+        _MICROPROOF_RESUME_SCHEMA,
         _load_microproof_gate,
         _require_current_microproof_gate,
         canonical_proof_media_inputs,
@@ -209,7 +210,16 @@ def _require_native_proof_gate(workspace, materialization, plan):
         or gate.get("proofPlanId") != plan["proofPlanId"]
     ):
         raise ValueError("native proof microproof gate identity differs")
-    _require_current_microproof_gate(plan, gate, preflight_hash=preflight["reportHash"])
+    _require_current_microproof_gate(
+        plan,
+        gate,
+        preflight_hash=preflight["reportHash"],
+        workspace=(
+            workspace
+            if gate.get("schemaVersion") == _MICROPROOF_RESUME_SCHEMA
+            else None
+        ),
+    )
 
 
 def require_native_proof_materialization(workspace, materialization, candidate):

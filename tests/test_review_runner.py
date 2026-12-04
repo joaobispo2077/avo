@@ -515,3 +515,33 @@ def test_fidelity_prerequisite_classification_blocks_without_fixing(
     )
     assert result["state"] == "blocked"
     assert result["approvalGatePath"] is None
+
+
+@pytest.mark.parametrize("change_request", [False, True])
+def test_watch_review_is_bound_to_current_request_scope(
+    tmp_path, monkeypatch, change_request
+):
+    from avo.timeline import review_runner
+
+    current = {"runId": "run-1", "editingCraft": "request-1"}
+    monkeypatch.setattr(
+        review_runner, "proof_request_scope", lambda _: dict(current), raising=False
+    )
+
+    class RequestWatch(FakeWatch):
+        def review(self, candidate, **request):
+            result = super().review(candidate, **request)
+            if change_request:
+                current["editingCraft"] = "new-request"
+            return result
+
+    watch = RequestWatch()
+    result = _run(tmp_path, None, watch)
+    assert watch.requests[0]["contract_context"]["requestScope"] == {
+        "runId": "run-1",
+        "editingCraft": "request-1",
+    }
+    if change_request:
+        assert result["state"] == "blocked"
+        assert "request changed" in result["blocker"]
+        assert not result["approvalGatePath"]
