@@ -754,6 +754,10 @@ class CuttingPreviewAdapter:
     def proof_tool_readiness(self, plan):
         return self.render_port.proof_tool_readiness(plan)
 
+    def proof_checkpoint_runtime(self):
+        observe = getattr(self.render_port, "proof_checkpoint_runtime", None)
+        return observe() if observe is not None else None
+
     def render_proof_plan(self, plan, output, *, window=None):
         return self.render_port.render_proof_plan(plan, output, window=window)
 

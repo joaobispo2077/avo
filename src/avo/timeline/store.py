@@ -268,6 +268,14 @@ def immutable_json_text(value: Any) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
 
 
+def _publish_immutable_temp(temp: Path, path: Path) -> None:
+    if os.name == "nt":
+        # Windows rename is atomic and fails if the target already exists.
+        os.rename(temp, path)
+    else:
+        os.link(temp, path)
+
+
 def write_immutable_json(path: Path, value: Any) -> Path:
     """Create one immutable JSON document, allowing only byte-equivalent retries."""
     path = Path(path)
@@ -280,7 +288,7 @@ def write_immutable_json(path: Path, value: Any) -> Path:
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temp, path)
+            _publish_immutable_temp(temp, path)
         except FileExistsError:
             try:
                 existing = path.read_text(encoding="utf-8")

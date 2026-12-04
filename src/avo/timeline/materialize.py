@@ -746,6 +746,20 @@ def _validated_absent_tracks(workspace: Any, proof_plan: dict[str, Any]) -> bool
     return False
 
 
+def _resolve_cut_without_tracks(workspace, proof_plan, required, inputs) -> bool:
+    from .proof_plan import ProofPlanCompiler
+
+    excluded = ProofPlanCompiler(workspace).require_excluded_cut_descendant(
+        proof_plan, "tracks"
+    )
+    if not excluded and not _validated_absent_tracks(workspace, proof_plan):
+        return False
+    _require_original_only_plan(proof_plan)
+    if excluded:
+        _resolve_tracks_audio_inputs(workspace, proof_plan, {}, required, inputs)
+    return True
+
+
 def _required_proof_sources(proof_plan: dict[str, Any]) -> set[str]:
     return {
         key.removeprefix("source:")
@@ -996,8 +1010,7 @@ def canonical_proof_media_inputs(
                 "mediaClass": str(source.get("mediaClass") or "source"),
                 "ancestry": deepcopy(source.get("ancestry") or []),
             }
-    if _validated_absent_tracks(workspace, proof_plan):
-        _require_original_only_plan(proof_plan)
+    if _resolve_cut_without_tracks(workspace, proof_plan, required, inputs):
         return inputs
     tracks_index = workspace.require_active("tracks")
     tracks = workspace.store("tracks").revision(tracks_index["headRevisionId"])
@@ -1051,7 +1064,7 @@ def _proof_plan_value(workspace: Any, proof_plan: dict[str, Any] | str | Path):
     return compiler, compiler.load(proof_plan)
 
 
-def _proof_readiness(render_port: Any, plan: dict[str, Any]) -> dict[str, bool]:
+def _proof_readiness(render_port: Any, plan: dict[str, Any]) -> dict[str, Any]:
     if not hasattr(render_port, "proof_tool_readiness"):
         raise ProofMaterializationError(
             "PROOF_TOOL_READINESS_UNKNOWN",
@@ -1065,7 +1078,10 @@ def _proof_readiness(render_port: Any, plan: dict[str, Any]) -> dict[str, bool]:
             "proof renderer returned invalid readiness evidence",
             "repair the renderer readiness adapter",
         )
-    normalized = {str(key): bool(value) for key, value in result.items()}
+    normalized = {
+        str(key): value if key == "cameraEnvironmentHash" else bool(value)
+        for key, value in result.items()
+    }
     normalized.setdefault(
         "proof-plan-executor", hasattr(render_port, "render_proof_plan")
     )
@@ -1080,7 +1096,7 @@ def _configured_proof_port(render_port: Any, workspace: Any, plan: dict) -> Any:
 
 def default_proof_readiness(
     plan: dict[str, Any], *, workspace: Any = None
-) -> dict[str, bool]:
+) -> dict[str, Any]:
     """Probe the selected default renderer through the outer composition boundary."""
     port = (
         _configured_proof_port(None, workspace, plan)
@@ -1163,6 +1179,55 @@ def _attach_cutting_verification(port, plan, result, frame_range):
         result["status"] = str(verification.get("status") or "blocked")
 
 
+_MICROPROOF_CHECKPOINT_BATCH = 16
+_MICROPROOF_RESUME_SCHEMA = "2.0.0"
+
+
+def _microproof_bounds(window):
+    return {
+        "startFrame": window["startFrame"],
+        "endFrameExclusive": window["endFrameExclusive"],
+    }
+
+
+def _microproof_runtime_hash(port):
+    from .contracts import content_hash
+
+    observe = getattr(port, "proof_checkpoint_runtime", None)
+    if observe is None:
+        # Existing injected renderer/test ports remain bound to the compiled plan.
+        return content_hash({})
+    observed = observe()
+    return content_hash(observed) if observed is not None else None
+
+
+def _owned_microproof_directory(workspace, plan):
+    directory = (
+        Path(workspace.timeline_dir).resolve() / "microproofs" / plan["proofPlanId"]
+    )
+    if directory.resolve() != directory:
+        raise ProofMaterializationError(
+            "PROOF_MICROPROOF_OUTPUT_STALE",
+            "microproof directory is aliased outside its owned path",
+            "restore the proof workspace's owned microproof directory",
+        )
+    return directory
+
+
+def _persist_microproof_gate(directory, gate):
+    import json
+
+    from .contracts import content_hash
+    from .store import write_immutable_json
+
+    gate["gateHash"] = content_hash(
+        {key: value for key, value in gate.items() if key != "gateHash"}
+    )
+    gate_path = directory / f"gate-{gate['gateHash'][:12]}.json"
+    write_immutable_json(gate_path, gate)
+    return {**json.loads(json.dumps(gate)), "path": str(gate_path)}
+
+
 def render_proof_microproofs(
     *,
     workspace: Any,
@@ -1170,42 +1235,26 @@ def render_proof_microproofs(
     media_inputs: dict[str, Any],
     render_port: Any | None = None,
 ) -> dict[str, Any]:
-    """Render every required risk window through the full proof's exact graph."""
-    import json
-
-    from .contracts import content_hash
+    """Settle required windows from the exact graph, resuming verified checks."""
+    from .proof_checkpoints import proof_request_scope
     from .review_runner import select_microproof_windows
-    from .store import write_immutable_json
 
     compiler, plan = _proof_plan_value(workspace, proof_plan)
     port = _configured_proof_port(render_port, workspace, plan)
-    from .proof_validation_stage import proof_validation_batch
-
-    # Per-window files are internal checks. Publish a gate only after the whole
-    # immutable batch has freshly rehashed every original/generated dependency.
     windows = select_microproof_windows(plan)
-    with proof_validation_batch(reuse_video_stages=len(windows) > 1):
-        readiness = _proof_readiness(port, plan)
-        preflight = compiler.require_preflight(
-            plan, media_inputs=media_inputs, tool_readiness=readiness
-        )
-        directory = (
-            Path(workspace.timeline_dir) / "microproofs" / str(plan["proofPlanId"])
-        )
-        suffix = Path(plan["output"]["path"]).suffix or ".mp4"
-        results = _render_required_microproofs(port, plan, windows, directory, suffix)
+    directory = _owned_microproof_directory(workspace, plan)
+    request_scope = proof_request_scope(workspace)
+    preflight, results, runtime_hash, batch_count = _render_required_microproofs(
+        port, plan, windows, directory, compiler, media_inputs, request_scope, workspace
+    )
     gate = {
-        "schemaVersion": "1.0.0",
+        "schemaVersion": _MICROPROOF_RESUME_SCHEMA,
         "proofPlanId": plan["proofPlanId"],
         "proofPlanHash": plan["proofPlanHash"],
         "preflightHash": preflight["reportHash"],
-        "requiredWindows": [
-            {
-                "startFrame": item["startFrame"],
-                "endFrameExclusive": item["endFrameExclusive"],
-            }
-            for item in windows
-        ],
+        "requestScope": request_scope,
+        "checkpointRuntimeHash": runtime_hash,
+        "requiredWindows": [_microproof_bounds(item) for item in windows],
         "results": results,
         "status": (
             "pass"
@@ -1215,50 +1264,161 @@ def render_proof_microproofs(
         "gateHash": "",
     }
     _record_cutting_coverage(plan, gate)
+    if gate["status"] == "pass" and batch_count > 1:
+        _require_encoded_windows(workspace, plan, gate)
     if "cameraEnvironmentHash" in preflight:
         gate["cameraEnvironmentHash"] = preflight["cameraEnvironmentHash"]
-    gate["gateHash"] = content_hash(
-        {key: value for key, value in gate.items() if key != "gateHash"}
-    )
-    gate_path = directory / f"gate-{gate['gateHash'][:12]}.json"
-    write_immutable_json(gate_path, gate)
-    return {**json.loads(json.dumps(gate)), "path": str(gate_path)}
+    return _persist_microproof_gate(directory, gate)
 
 
-def _render_required_microproofs(port, plan, windows, directory, suffix):
-    results = []
-    for index, window in enumerate(windows, 1):
-        frame_range = {
-            "startFrame": int(window["startFrame"]),
-            "endFrameExclusive": int(window["endFrameExclusive"]),
-        }
-        output = directory / f"window-{index:04d}{suffix}"
+def _render_microproof_window(port, plan, window, output):
+    frame_range = _microproof_bounds(window)
+    result = {
+        "window": frame_range,
+        "reasons": list(window["reasons"]),
+        "operationIds": list(window["operationIds"]),
+    }
+    try:
+        rendered = _proof_render(port, plan, output, window=frame_range)
+        result.update(
+            status=str(rendered.get("status") or "pass"),
+            output=rendered["output"],
+            graphHash=str(rendered.get("graphHash") or ""),
+        )
+        camera = (rendered.get("producer") or {}).get("camera")
+        if camera is not None:
+            result["cameraProvenance"] = deepcopy(camera)
+        if "soundMixReview" in rendered:
+            result["soundMixReview"] = rendered["soundMixReview"]
+        _attach_cutting_verification(port, plan, result, frame_range)
+    except Exception as exc:
+        result.update(status="fail", error=str(exc))
+    return result
+
+
+def _reusable_microproof(checkpoint, plan, window, directory, index):
+    result = checkpoint.load()
+    if (
+        not result
+        or result.get("status") != "pass"
+        or result.get("reasons") != window["reasons"]
+        or result.get("operationIds") != window["operationIds"]
+    ):
+        return None
+    if not _matches_encoded_window(
+        result, _microproof_bounds(window), directory, plan, index, resumable=True
+    ):
+        return None
+    cutting = plan.get("validationPlan", {}).get("cutting") or {}
+    if cutting.get("required"):
         try:
-            rendered = _proof_render(port, plan, output, window=frame_range)
-            result = {
-                "window": frame_range,
-                "reasons": list(window["reasons"]),
-                "operationIds": list(window["operationIds"]),
-                "status": str(rendered.get("status") or "pass"),
-                "output": rendered["output"],
-                "graphHash": str(rendered.get("graphHash") or ""),
-            }
-            camera = (rendered.get("producer") or {}).get("camera")
-            if camera is not None:
-                result["cameraProvenance"] = deepcopy(camera)
-            if "soundMixReview" in rendered:
-                result["soundMixReview"] = rendered["soundMixReview"]
-            _attach_cutting_verification(port, plan, result, frame_range)
-        except Exception as exc:
-            result = {
-                "window": frame_range,
-                "reasons": list(window["reasons"]),
-                "operationIds": list(window["operationIds"]),
-                "status": "fail",
-                "error": str(exc),
-            }
-        results.append(result)
-    return results
+            _require_cutting_result(plan, cutting, result)
+        except ProofMaterializationError:
+            return None
+    return result
+
+
+def _microproof_window_attempt(
+    checkpoint, claims, port, plan, window, directory, index
+):
+    from uuid import uuid4
+
+    if checkpoint is not None:
+        cached = _reusable_microproof(checkpoint, plan, window, directory, index)
+        if cached is not None:
+            return cached, False
+        claims.enter_context(checkpoint.claim())
+        cached = _reusable_microproof(checkpoint, plan, window, directory, index)
+        if cached is not None:
+            return cached, False
+    suffix = Path(plan["output"]["path"]).suffix or ".mp4"
+    output = directory / f"window-{index:04d}-{uuid4().hex[:16]}{suffix}"
+    return _render_microproof_window(port, plan, window, output), True
+
+
+def _require_same_microproof_preflight(
+    preflight, current, runtime_hash, observed_runtime
+):
+    if preflight is not None and (
+        current["reportHash"] != preflight["reportHash"]
+        or observed_runtime != runtime_hash
+    ):
+        raise ProofMaterializationError(
+            "PROOF_MICROPROOF_STALE",
+            "proof preflight changed while checking required windows",
+            "recheck the current immutable plan before resuming",
+        )
+
+
+def _save_microproof_batch(workspace, request_scope, pending):
+    from .proof_checkpoints import proof_request_scope
+
+    if proof_request_scope(workspace) != request_scope:
+        raise ProofMaterializationError(
+            "PROOF_MICROPROOF_STALE",
+            "the bound user request changed while checking proof windows",
+            "restart proof verification for the current request",
+        )
+    for checkpoint, result in pending:
+        if checkpoint is not None and result["status"] == "pass":
+            checkpoint.save(result)
+
+
+def _render_required_microproofs(
+    port, plan, windows, directory, compiler, media_inputs, request_scope, workspace
+):
+    from contextlib import ExitStack
+
+    from .proof_checkpoints import ProofCheckpoint
+    from .proof_validation_stage import proof_validation_batch
+
+    preflight, results, runtime_hash = None, [], None
+    batch_count = 0
+    while preflight is None or len(results) < len(windows):
+        batch_count += 1
+        pending = []
+        with ExitStack() as claims:
+            with proof_validation_batch(reuse_video_stages=len(windows) > 1):
+                # A completed checkpoint is safe only when this same group passes
+                # the existing fresh source and generated-dependency closing checks.
+                current = compiler.require_preflight(
+                    plan,
+                    media_inputs=media_inputs,
+                    tool_readiness=_proof_readiness(port, plan),
+                )
+                observed_runtime = _microproof_runtime_hash(port)
+                _require_same_microproof_preflight(
+                    preflight, current, runtime_hash, observed_runtime
+                )
+                preflight, runtime_hash = current, observed_runtime
+                for i in range(len(results), len(windows)):
+                    window = windows[i]
+                    checkpoint = (
+                        ProofCheckpoint(
+                            directory / "checkpoints",
+                            {
+                                "kind": "native-microproof",
+                                "proofPlanHash": plan["proofPlanHash"],
+                                "preflightHash": preflight["reportHash"],
+                                "requestScope": request_scope,
+                                "runtimeHash": runtime_hash,
+                                "window": window,
+                                "index": i + 1,
+                            },
+                        )
+                        if runtime_hash is not None
+                        else None
+                    )
+                    result, executed = _microproof_window_attempt(
+                        checkpoint, claims, port, plan, window, directory, i + 1
+                    )
+                    results.append(result)
+                    if executed:
+                        pending.append((checkpoint, result))
+                    if len(pending) >= _MICROPROOF_CHECKPOINT_BATCH:
+                        break
+            _save_microproof_batch(workspace, request_scope, pending)
+    return preflight, results, runtime_hash, batch_count
 
 
 def _load_microproof_gate(value: dict[str, Any] | str | Path) -> dict[str, Any]:
@@ -1332,8 +1492,29 @@ def _require_cutting_gate(plan, gate):
         )
 
 
+def _microproof_gate_matches_scope(gate, workspace, render_port):
+    from .proof_checkpoints import proof_request_scope
+
+    if gate.get("schemaVersion") != _MICROPROOF_RESUME_SCHEMA:
+        return True
+    return (
+        workspace is not None
+        and gate.get("requestScope") == proof_request_scope(workspace)
+        and (
+            render_port is None
+            or gate.get("checkpointRuntimeHash")
+            == _microproof_runtime_hash(render_port)
+        )
+    )
+
+
 def _require_current_microproof_gate(
-    plan: dict[str, Any], gate: dict[str, Any], *, preflight_hash: str, workspace=None
+    plan: dict[str, Any],
+    gate: dict[str, Any],
+    *,
+    preflight_hash: str,
+    workspace=None,
+    render_port=None,
 ) -> None:
     from .contracts import content_hash
     from .review_runner import select_microproof_windows
@@ -1350,19 +1531,14 @@ def _require_current_microproof_gate(
     if (
         gate.get("proofPlanHash") != plan["proofPlanHash"]
         or gate.get("preflightHash") != preflight_hash
+        or not _microproof_gate_matches_scope(gate, workspace, render_port)
     ):
         raise ProofMaterializationError(
             "PROOF_MICROPROOF_STALE",
-            "microproof evidence belongs to a different plan or preflight",
+            "microproof evidence belongs to a different plan, request, preflight or runtime",
             "rerun microproofs from the current immutable plan",
         )
-    required = [
-        {
-            "startFrame": item["startFrame"],
-            "endFrameExclusive": item["endFrameExclusive"],
-        }
-        for item in select_microproof_windows(plan)
-    ]
+    required = [_microproof_bounds(item) for item in select_microproof_windows(plan)]
     if gate.get("requiredWindows") != required:
         raise ProofMaterializationError(
             "PROOF_MICROPROOF_INCOMPLETE",
@@ -1400,33 +1576,169 @@ def _require_window_statuses(gate, required):
         )
 
 
-def _require_encoded_windows(workspace, plan, gate):
+def _matches_encoded_window(result, window, directory, plan, index, *, resumable):
+    import re
+
     from .contracts import file_fingerprint
 
+    suffix = Path(plan["output"]["path"]).suffix or ".mp4"
+    prefix = f"window-{index:04d}"
+    try:
+        recorded = result["output"]
+        locator = Path(recorded["locator"])
+        if resumable:
+            stem = re.escape(prefix) + r"-[0-9a-f]{16}" + re.escape(suffix)
+            if not re.fullmatch(stem, locator.name):
+                return False
+            expected = directory / locator.name
+        else:
+            expected = directory / (prefix + suffix)
+        return (
+            result["window"] == window
+            and expected.resolve() == expected
+            and locator == expected
+            and file_fingerprint(expected) == recorded
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _require_encoded_windows(workspace, plan, gate):
     directory = (
         Path(workspace.timeline_dir).resolve() / "microproofs" / plan["proofPlanId"]
     )
-    suffix = Path(plan["output"]["path"]).suffix or ".mp4"
     for index, (window, result) in enumerate(
         zip(gate["requiredWindows"], gate["results"], strict=True), 1
     ):
-        expected = directory / f"window-{index:04d}{suffix}"
-        try:
-            recorded = result["output"]
-            if (
-                result["window"] == window
-                and expected.resolve() == expected
-                and Path(recorded["locator"]).resolve() == expected
-                and file_fingerprint(expected) == recorded
-            ):
-                continue
-        except (OSError, KeyError, TypeError, ValueError):
-            pass
+        if _matches_encoded_window(
+            result,
+            window,
+            directory,
+            plan,
+            index,
+            resumable=gate.get("schemaVersion") == _MICROPROOF_RESUME_SCHEMA,
+        ):
+            continue
         raise ProofMaterializationError(
             "PROOF_MICROPROOF_OUTPUT_STALE",
             f"encoded evidence changed for frames {window['startFrame']} to {window['endFrameExclusive'] - 1}",
             "rerender the required microproof windows from the current canonical plan",
         )
+
+
+def proof_candidate_output_path(plan, retry_attempt_id=None):
+    """Derive an immutable sibling for an explicit initial cut retry."""
+    import re
+
+    planned = Path(plan["output"]["path"])
+    if retry_attempt_id is None:
+        return planned
+    if (
+        plan.get("checkpoint") != "cut-proof"
+        or not isinstance(retry_attempt_id, str)
+        or not re.fullmatch(r"[a-f0-9]{32}", retry_attempt_id)
+    ):
+        raise ValueError("invalid initial cut proof retry attempt")
+    path = planned.absolute().with_name(
+        f"proof-retry-{plan['proofPlanHash'][:12]}-{retry_attempt_id}{planned.suffix}"
+    )
+    if path == planned.absolute() or path.resolve() != path:
+        raise ValueError("initial cut proof retry output path is aliased")
+    return path
+
+
+def _proof_build_materialization_id(plan, output, retry_attempt_id=None):
+    from .contracts import content_hash
+
+    identity = output["sha256"]
+    if retry_attempt_id is not None:
+        identity = content_hash([identity, retry_attempt_id])
+    return f"proof-build-{plan['proofPlanHash'][:12]}-{identity[:12]}"
+
+
+def _require_retry_gate_scope(gate, scope):
+    if (
+        gate.get("schemaVersion") != _MICROPROOF_RESUME_SCHEMA
+        or gate.get("requestScope") != scope
+    ):
+        raise ValueError(
+            "initial cut proof retry requires the same current request scope"
+        )
+
+
+def _active_native_cut_record(workspace, plan, materialization_ref):
+    import json
+    import re
+
+    from .contracts import document_hash_excluding
+
+    identity = materialization_ref["artifactId"]
+    if not re.fullmatch(r"proof-build-[a-f0-9]{12}-[a-f0-9]{12}", identity):
+        raise ValueError("initial cut proof retry requires a native candidate")
+    path = (
+        Path(workspace.timeline_dir)
+        / "materializations"
+        / "proof-plan"
+        / f"{identity}.json"
+    )
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("cannot read the active native cut materialization") from exc
+    expected_record = {
+        "kind": "proof-plan",
+        "checkpoint": "cut-proof",
+        "proofPlanId": plan["proofPlanId"],
+        "proofPlanHash": plan["proofPlanHash"],
+        "materializationId": identity,
+        "materializationHash": materialization_ref["sha256"],
+    }
+    if not isinstance(record, dict) or (
+        any(record.get(key) != expected for key, expected in expected_record.items())
+        or record["materializationHash"]
+        != document_hash_excluding(record, "materializationHash")
+    ):
+        raise ValueError(
+            "active native materialization is not bound to the exact proof plan"
+        )
+    return record
+
+
+def initial_cut_retry_scope(workspace, plan, materialization_ref):
+    """Read the previous candidate's request basis, never its media or verdicts."""
+    import re
+
+    from .contracts import document_hash_excluding
+    from .proof_checkpoints import proof_request_scope
+
+    record = _active_native_cut_record(workspace, plan, materialization_ref)
+    digest = str(record.get("microproofGateHash") or "")
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("active native materialization lacks an exact microproof gate")
+    gate = _load_microproof_gate(
+        _owned_microproof_directory(workspace, plan) / f"gate-{digest[:12]}.json"
+    )
+    if (
+        gate.get("gateHash") != digest
+        or document_hash_excluding(gate, "gateHash") != digest
+        or gate.get("proofPlanHash") != plan["proofPlanHash"]
+    ):
+        raise ValueError("active native materialization's microproof gate was modified")
+    scope = proof_request_scope(workspace)
+    _require_retry_gate_scope(gate, scope)
+    return scope
+
+
+def _render_full_proof_candidate(port, plan, gate, attempt, scope):
+    output = proof_candidate_output_path(plan, attempt)
+    if attempt is not None:
+        _require_retry_gate_scope(gate, scope)
+        if output.exists():
+            raise ValueError("initial cut proof retry output already exists")
+    rendered = _proof_render(port, plan, output, window=None)
+    if attempt is not None:
+        proof_candidate_output_path(plan, attempt)
+    return rendered
 
 
 def materialize_proof_plan(
@@ -1436,6 +1748,8 @@ def materialize_proof_plan(
     microproof_gate: dict[str, Any] | str | Path,
     media_inputs: dict[str, Any],
     render_port: Any | None = None,
+    retry_attempt_id: str | None = None,
+    retry_request_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a full candidate only after current required microproofs pass."""
     if isinstance(proof_plan, dict) and proof_plan.get("previewOnly"):
@@ -1470,16 +1784,17 @@ def materialize_proof_plan(
             gate,
             preflight_hash=preflight["reportHash"],
             workspace=workspace,
+            render_port=port,
         )
-        output = Path(plan["output"]["path"])
-        rendered = _proof_render(port, plan, output, window=None)
+        rendered = _render_full_proof_candidate(
+            port, plan, gate, retry_attempt_id, retry_request_scope
+        )
     record = {
         "schemaVersion": "1.0.0",
         "kind": "proof-plan",
         "checkpoint": plan.get("checkpoint", "pre-master"),
-        "materializationId": (
-            f"proof-build-{plan['proofPlanHash'][:12]}-"
-            f"{rendered['output']['sha256'][:12]}"
+        "materializationId": _proof_build_materialization_id(
+            plan, rendered["output"], retry_attempt_id
         ),
         "proofPlanId": plan["proofPlanId"],
         "proofPlanHash": plan["proofPlanHash"],
@@ -1492,6 +1807,8 @@ def materialize_proof_plan(
         "createdAt": now_iso(),
         "materializationHash": "",
     }
+    if retry_attempt_id is not None:
+        record["retryAttemptId"] = retry_attempt_id
     if "soundMixReview" in rendered:
         record["soundMixReview"] = rendered["soundMixReview"]
     record["materializationHash"] = content_hash(
@@ -1535,6 +1852,7 @@ def proof_build_status(
                 gate,
                 preflight_hash=preflight["reportHash"],
                 workspace=workspace,
+                render_port=port,
             )
             gate_state = "pass"
             gate_hash = gate["gateHash"]

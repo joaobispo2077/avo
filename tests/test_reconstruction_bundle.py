@@ -377,6 +377,29 @@ def test_reconstruction_preserves_fingerprinted_raw_review_artifacts(tmp_path: P
     assert entry["sha256"] == file_fingerprint(raw)["sha256"]
 
 
+def test_reconstruction_preserves_legacy_review_artifact(tmp_path: Path):
+    workspace, basename = canonical_project(tmp_path)
+    artifact = tmp_path / "edit" / "animations" / "card-check.log"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("verified card", encoding="utf-8")
+    review = workspace.review_dir / "review.json"
+    original = json.dumps({"evidence": {"card": file_fingerprint(artifact)}})
+    review.write_text(original, encoding="utf-8")
+
+    bundle = build_reconstruction_bundle(
+        workspace, master_basename=basename, actor="creator"
+    )
+    assert any(
+        item["path"] == "edit/animations/card-check.log" for item in bundle["files"]
+    )
+    assert review.read_text(encoding="utf-8") == original
+    artifact.write_text("changed", encoding="utf-8")
+    with pytest.raises(ReconstructionError, match="referenced review artifact changed"):
+        build_reconstruction_bundle(
+            workspace, master_basename=basename, actor="creator"
+        )
+
+
 def test_bundle_preserves_current_media_and_delivery_receipt(tmp_path: Path):
     workspace, basename = canonical_project(tmp_path)
     media = tmp_path / "edit" / "custom-audio" / "dialogue.wav"

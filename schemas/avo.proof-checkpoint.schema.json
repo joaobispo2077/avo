@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://avo.local/schemas/avo.proof-checkpoint.schema.json",
+  "title": "Settled exact work-unit receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "checkpointSha256", "result"],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "checkpointSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "result": { "type": "object" }
+  }
+}
