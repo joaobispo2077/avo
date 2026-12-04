@@ -276,10 +276,11 @@ def test_camera_environment_changes_preflight_and_invalidates_old_microproof_gat
         "preflightHash": first["reportHash"],
     }
     gate["gateHash"] = content_hash(gate)
-    with pytest.raises(ProofMaterializationError, match="different plan or preflight"):
+    with pytest.raises(ProofMaterializationError) as stale:
         _require_current_microproof_gate(
             plan, gate, preflight_hash=second["reportHash"]
         )
+    assert stale.value.code == "PROOF_MICROPROOF_STALE"
     unbound = compiler.preflight(
         plan,
         media_inputs={},
@@ -306,18 +307,17 @@ def test_microproof_results_retain_the_actual_camera_producer(
             "producer": {"camera": observed},
         },
     )
-    windows = [
-        {
-            "startFrame": 0,
-            "endFrameExclusive": 3,
-            "reasons": ["camera"],
-            "operationIds": ["camera-original"],
-        }
-    ]
-    result = materialize._render_required_microproofs(
-        object(), {"validationPlan": {}}, windows, tmp_path, ".mkv"
+    window = {
+        "startFrame": 0,
+        "endFrameExclusive": 3,
+        "reasons": ["camera"],
+        "operationIds": ["camera-original"],
+    }
+    result = materialize._render_microproof_window(
+        object(), {"validationPlan": {}}, window, tmp_path / "camera.mkv"
     )
-    assert result[0]["cameraProvenance"] == observed
+    assert result["status"] == "pass"
+    assert result["cameraProvenance"] == observed
 
 
 def test_same_version_shim_target_replacement_changes_runtime_identity(

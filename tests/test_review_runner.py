@@ -515,3 +515,88 @@ def test_fidelity_prerequisite_classification_blocks_without_fixing(
     )
     assert result["state"] == "blocked"
     assert result["approvalGatePath"] is None
+
+
+@pytest.mark.parametrize("change_request", [False, True])
+def test_watch_review_is_bound_to_current_request_scope(
+    tmp_path, monkeypatch, change_request
+):
+    from avo.timeline import review_runner
+
+    current = {"runId": "run-1", "editingCraft": "request-1"}
+    monkeypatch.setattr(
+        review_runner, "proof_request_scope", lambda _: dict(current), raising=False
+    )
+
+    class RequestWatch(FakeWatch):
+        def review(self, candidate, **request):
+            result = super().review(candidate, **request)
+            if change_request:
+                current["editingCraft"] = "new-request"
+            return result
+
+    watch = RequestWatch()
+    result = _run(tmp_path, None, watch)
+    assert watch.requests[0]["contract_context"]["requestScope"] == {
+        "runId": "run-1",
+        "editingCraft": "request-1",
+    }
+    if change_request:
+        assert result["state"] == "blocked"
+        assert "request changed" in result["blocker"]
+        assert not result["approvalGatePath"]
+
+
+def test_watch_local_scope_ignores_only_candidate_outputs(tmp_path, monkeypatch):
+    from avo.timeline import review_runner
+    from avo.timeline.contracts import file_fingerprint
+
+    scope = {"runId": "test-run", "motion": "same-request"}
+    monkeypatch.setattr(review_runner, "proof_request_scope", lambda _: scope)
+    watch = FakeWatch()
+    review_dir = tmp_path / "review"
+    candidate = tmp_path / "proof.mp4"
+    runner = ReviewRunner(
+        review_root=review_dir,
+        transcription=FakeTranscript(),
+        watch=watch,
+        deterministic_qc=FakeQc(),
+        clock=lambda: "2026-09-02T00:00:00Z",
+    )
+    plan = {"proof-plan": "b" * 64, "cmap": "c" * 64, "sync-map": "d" * 64}
+    for version in (1, 2):
+        candidate.write_bytes(f"render attempt {version}".encode())
+        candidate_hash = file_fingerprint(candidate)["sha256"]
+        materialization_hash = str(version) * 64
+        result = runner.run(
+            checkpoint="cut-proof",
+            candidate=candidate,
+            dependencies={
+                **plan,
+                "cutOutput": candidate_hash,
+                "microproof-gate": str(version + 2) * 64,
+            },
+            render_profile="proof",
+            materialization={
+                "kind": "proof-plan",
+                "checkpoint": "cut-proof",
+                "proofPlanHash": plan["proof-plan"],
+                "materializationHash": materialization_hash,
+                "output": {"sha256": candidate_hash},
+            },
+            materialization_path=tmp_path / "materialization.json",
+        )
+        assert result["candidate"]["sha256"] == candidate_hash
+        assert (
+            result["candidate"]["dependencies"]["materialization"]
+            == materialization_hash
+        )
+
+    first, second = watch.requests
+    assert first["checkpoint_root"] == second["checkpoint_root"]
+    assert first["artifact_dir"] != second["artifact_dir"]
+    prior, repaired = (item["contract_context"] for item in (first, second))
+    assert prior["localDependencies"] == repaired["localDependencies"] == plan
+    assert prior["candidateSha256"] != repaired["candidateSha256"]
+    assert prior["dependencies"] != repaired["dependencies"]
+    assert prior["transcriptContentSha256"] == repaired["transcriptContentSha256"]

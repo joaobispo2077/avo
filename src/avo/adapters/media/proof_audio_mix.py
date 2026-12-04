@@ -15,6 +15,7 @@ from avo.adapters.media.audio_tracks import (
     AudioGraphError,
     compile_continuous_audio_graph,
 )
+from avo.audio_restoration import validate_dialogue_noise_policy
 from avo.loudness_profiles import limiter_filter_for
 from avo.timeline.contracts import file_fingerprint, validate_document
 from avo.timeline.event_clock import sample_rate_boundary
@@ -219,7 +220,25 @@ def _effects(graph, lead_ids):
     return effects
 
 
+def _trim_noise_policy(params, node, effects):
+    if "dialogueTreatmentPolicy" in params:
+        raise AudioGraphError(
+            "Dialogue treatment cannot process music, SFX or ambience"
+        )
+    if "dialogueNoiseReductionPolicy" not in params:
+        return
+    source = params.get("source")
+    if node["kind"] != "source" or not isinstance(source, dict):
+        raise AudioGraphError("Noise reduction requires an identified dialogue source")
+    effects["noise"] = validate_dialogue_noise_policy(
+        params["dialogueNoiseReductionPolicy"],
+        source["streamIndex"],
+        node["channelMap"],
+    )
+
+
 def _trim_fades(graph, effects, lead_ids):
+    nodes = {node["nodeId"]: node for node in graph["nodes"]}
     allowed = {
         "nodeId",
         "sourceId",
@@ -239,10 +258,7 @@ def _trim_fades(graph, effects, lead_ids):
             raise AudioGraphError("Unsupported source trim parameters in audio mix")
         if node_id in lead_ids:
             continue
-        if {"dialogueNoiseReductionPolicy", "dialogueTreatmentPolicy"} & set(params):
-            raise AudioGraphError(
-                "Dialogue treatment cannot process music, SFX or ambience"
-            )
+        _trim_noise_policy(params, nodes[node_id], effects[node_id])
         fade = {key: params.get(key, 0) for key in ("fadeInSamples", "fadeOutSamples")}
         if not any(fade.values()):
             continue
@@ -433,6 +449,12 @@ def _node_chain(node_id, node, ordinal, labels, effects, first, last):
             raise AudioGraphError("Proof mix requires stereo target mapping")
         chain = f"[{labels[node_id]}]atrim=start_sample={a}:end_sample={b},asetpts=PTS-STARTPTS"
         chain += f",aresample=48000,pan=stereo|c0=c{mapping[0]}|c1=c{mapping[1]}"
+        if "noise" in effects[node_id]:
+            from .proof_executor import _dialogue_noise_filter
+
+            # Source staging already maps the selected microphone to channel zero.
+            policy = {**effects[node_id]["noise"], "channelIndex": 0}
+            chain += _dialogue_noise_filter(policy, node)
         chain += _gain_filter(effects[node_id].get("gain"))
         fade = effects[node_id].get("fade", {})
         for key, direction in [("fadeInSamples", "in"), ("fadeOutSamples", "out")]:

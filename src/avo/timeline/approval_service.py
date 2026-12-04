@@ -112,6 +112,41 @@ def _require_native_plan_binding(materialization, plan):
             )
 
 
+def _require_native_cut_output_path(workspace, materialization, plan, candidate):
+    import json
+
+    from .materialize import (
+        _proof_build_materialization_id,
+        proof_candidate_output_path,
+    )
+
+    attempt = materialization.get("retryAttemptId")
+    expected = proof_candidate_output_path(plan, attempt)
+    if Path(candidate).resolve() != expected.resolve():
+        raise ValueError("native cut candidate path differs from proof plan")
+    if "retryAttemptId" not in materialization:
+        return
+    if attempt is None or Path(candidate).absolute() != expected:
+        raise ValueError("native cut retry candidate must use its exact attempt path")
+    identity = _proof_build_materialization_id(plan, materialization["output"], attempt)
+    if materialization.get("materializationId") != identity:
+        raise ValueError("native cut retry materialization identity differs")
+    path = (
+        Path(workspace.timeline_dir)
+        / "materializations"
+        / "proof-plan"
+        / f"{identity}.json"
+    )
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("native cut retry has no immutable materialization") from exc
+    if stored != materialization:
+        raise ValueError(
+            "native cut retry materialization differs from the immutable record"
+        )
+
+
 def require_native_cut_materialization(workspace, materialization, candidate):
     """Verify native source-only lineage without requiring a legacy projection."""
     from .proof_plan import ProofPlanCompiler
@@ -127,8 +162,7 @@ def require_native_cut_materialization(workspace, materialization, candidate):
         or actual["sizeBytes"] != declared["sizeBytes"]
     ):
         raise ValueError("native cut candidate bytes differ from materialization")
-    if Path(candidate).resolve() != Path(plan["output"]["path"]).resolve():
-        raise ValueError("native cut candidate path differs from proof plan")
+    _require_native_cut_output_path(workspace, materialization, plan, candidate)
     if Path(declared["locator"]).resolve() != Path(candidate).resolve():
         raise ValueError("native cut output locator differs from candidate")
     _require_native_proof_gate(workspace, materialization, plan)
@@ -183,6 +217,7 @@ def native_proof_dependencies(materialization: dict[str, Any]) -> dict[str, str]
 
 def _require_native_proof_gate(workspace, materialization, plan):
     from .materialize import (
+        _MICROPROOF_RESUME_SCHEMA,
         _load_microproof_gate,
         _require_current_microproof_gate,
         canonical_proof_media_inputs,
@@ -209,7 +244,16 @@ def _require_native_proof_gate(workspace, materialization, plan):
         or gate.get("proofPlanId") != plan["proofPlanId"]
     ):
         raise ValueError("native proof microproof gate identity differs")
-    _require_current_microproof_gate(plan, gate, preflight_hash=preflight["reportHash"])
+    _require_current_microproof_gate(
+        plan,
+        gate,
+        preflight_hash=preflight["reportHash"],
+        workspace=(
+            workspace
+            if gate.get("schemaVersion") == _MICROPROOF_RESUME_SCHEMA
+            else None
+        ),
+    )
 
 
 def require_native_proof_materialization(workspace, materialization, candidate):
@@ -486,8 +530,39 @@ def _require_plan_sources(lock, dependencies, materialization):
             raise ValueError(f"proof-plan source binding is stale: {key}")
 
 
+def _is_cut_with_excluded_descendants(plan, materialization):
+    return (
+        plan.get("checkpoint") == "cut-proof"
+        and (materialization or {}).get("kind") == "proof-plan"
+        and any(
+            f"excluded:{name}" in plan["canonicalInputLock"]
+            for name in ("bmap", "tracks", "animation")
+        )
+    )
+
+
+def _require_excluded_cut_review(workspace, plan, review, materialization):
+    _require_native_plan_binding(materialization, plan)
+    output = materialization["output"]
+    expected = require_native_cut_materialization(
+        workspace, materialization, Path(output["locator"])
+    )
+    candidate = review["candidate"]
+    if candidate["sha256"] != expected["cutOutput"] or any(
+        candidate["dependencies"].get(key) != value for key, value in expected.items()
+    ):
+        raise ValueError("review native cut dependencies differ from materialization")
+    _require_plan_sources(
+        plan["canonicalInputLock"], candidate["dependencies"], materialization
+    )
+
+
 def _require_plan_current_inputs(workspace, plan, review, materialization):
     from .sound_proof import require_current_word_sound
+
+    if _is_cut_with_excluded_descendants(plan, materialization):
+        _require_excluded_cut_review(workspace, plan, review, materialization)
+        return
 
     dependencies = review["candidate"]["dependencies"]
     lock = plan["canonicalInputLock"]

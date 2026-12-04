@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from avo.timeline.contracts import content_hash, file_fingerprint
-from avo.timeline.materialize import _render_required_microproofs
+from avo.timeline.materialize import _render_microproof_window
 from avo.timeline.sound_mix_review import summarize_sound_mix
 
 
@@ -132,7 +132,8 @@ def test_required_proof_window_retains_measurement_with_verified_candidate(
 
     port = SimpleNamespace(render_proof_plan=render)
     required = {**window, "reasons": ["timed-event"], "operationIds": ["hit"]}
-    (result,) = _render_required_microproofs(port, plan, [required], tmp_path, ".mkv")
+    result = _render_microproof_window(port, plan, required, tmp_path / "sound.mkv")
+    assert result["status"] == "pass"
     evidence = result["soundMixReview"]
     assert evidence["eventIds"] == ["hit"]
     assert evidence["candidateSha256"] == result["output"]["sha256"]

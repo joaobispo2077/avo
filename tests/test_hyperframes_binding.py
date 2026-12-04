@@ -115,9 +115,16 @@ def test_compiler_binds_canonical_geometry_at_preview_scale(monkeypatch, fault):
         )
 
 
-def build(tmp_path, fault=None):
+def build(tmp_path, fault=None, *, raw_canvas=False):
     def snapshot_with_canvas(*args, **kwargs):
         value = cmap_snapshot(*args, **kwargs)
+        if raw_canvas:
+            value["renderOutput"] = {
+                "width": 256,
+                "height": 192,
+                "frameRate": {"num": 30, "den": 1},
+            }
+            return value
         value["originRef"] = {
             "importId": "a" * 64,
             "exportSha256": "b" * 64,
@@ -591,3 +598,49 @@ def test_receipt_cannot_claim_missing_or_inconsistent_evidence(receipt_asset, fa
     record = GeneratedAssetService._seal(record)
     with pytest.raises(HyperframesBindingError):
         verify_generated_record(ws, record, environment)
+
+
+def test_raw_canvas_resolves_without_import_authority(tmp_path):
+    value = build(tmp_path, raw_canvas=True)
+    binding = resolve_binding(value.workspace, value.instance["instanceId"])
+    assert binding["canonicalCanvas"] == {"width": 256, "height": 192}
+    index = value.workspace.require_active("cmap")
+    snapshot = value.workspace.store("cmap").revision(index["headRevisionId"])[
+        "snapshot"
+    ]
+    assert not {"originRef", "sourceAssemblyPolicy", "importOutput"}.intersection(
+        snapshot
+    )
+
+
+def test_raw_canvas_missing_or_mismatched_clock_remains_blocked():
+    contract = {"width": 128, "height": 72, "frameRate": {"num": 30, "den": 1}}
+    for canvas in (
+        None,
+        {"width": 256, "height": 144, "frameRate": {"num": 60, "den": 1}},
+    ):
+        snapshot = {"segments": []}
+        if canvas is not None:
+            snapshot["renderOutput"] = canvas
+        with pytest.raises(HyperframesBindingError, match="canvas|clock"):
+            _MODULE_OBJECT._canonical_canvas({"cmap": snapshot}, contract)
+
+
+def test_raw_canvas_rejects_aspect_change_or_import_override():
+    contract = {"width": 128, "height": 72, "frameRate": {"num": 30, "den": 1}}
+    canvas = {"width": 256, "height": 192, "frameRate": {"num": 30, "den": 1}}
+    with pytest.raises(HyperframesBindingError, match="aspect ratio"):
+        _MODULE_OBJECT._canonical_canvas(
+            {"cmap": {"segments": [], "renderOutput": canvas}}, contract
+        )
+    snapshot = {"segments": [], "renderOutput": canvas, "importOutput": canvas}
+    with pytest.raises(HyperframesBindingError, match="imported canvas authority"):
+        _MODULE_OBJECT._canonical_canvas({"cmap": snapshot}, contract)
+
+
+def test_imported_canvas_binding_behavior_is_preserved():
+    canvas = {"width": 256, "height": 144, "frameRate": {"num": 30, "den": 1}}
+    contract = {"width": 128, "height": 72, "frameRate": {"num": 30, "den": 1}}
+    assert _MODULE_OBJECT._canonical_canvas(
+        {"cmap": {"importOutput": canvas}}, contract
+    ) == {"width": 256, "height": 144}

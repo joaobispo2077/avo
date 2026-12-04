@@ -902,6 +902,10 @@
           "type": "number",
           "minimum": -30,
           "maximum": 30
+        },
+        "dialogueNoiseReductionPolicy": {
+          "type": "object",
+          "description": "Existing source-scoped presenter-dialogue afftdn policy; validated against this exact stream and centered channel selection."
         }
       }
     }

@@ -308,3 +308,36 @@ def test_native_fidelity_rejects_missing_persisted_materialization(native_fideli
     )
     assert result["disposition"] == "blocked"
     assert "persisted" in str(result["findings"])
+
+
+def test_resumable_native_gate_revalidates_the_current_request(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from avo.timeline import approval_service, materialize
+    from avo.timeline.proof_plan import ProofPlanCompiler
+
+    workspace = SimpleNamespace(timeline_dir=tmp_path)
+    gate = {
+        "schemaVersion": "2.0.0",
+        "proofPlanId": "test",
+        "gateHash": "b" * 64,
+    }
+    monkeypatch.setattr(ProofPlanCompiler, "__init__", lambda *args: None)
+    monkeypatch.setattr(
+        ProofPlanCompiler,
+        "require_preflight",
+        lambda *args, **kw: {"reportHash": "a" * 64},
+    )
+    monkeypatch.setattr(materialize, "canonical_proof_media_inputs", lambda *args: {})
+    monkeypatch.setattr(materialize, "default_proof_readiness", lambda *args, **kw: {})
+    monkeypatch.setattr(materialize, "_load_microproof_gate", lambda *args: gate)
+
+    def verify(*args, **kwargs):
+        assert kwargs.get("workspace") is workspace
+
+    monkeypatch.setattr(materialize, "_require_current_microproof_gate", verify)
+    approval_service._require_native_proof_gate(
+        workspace,
+        {"preflightHash": "a" * 64, "microproofGateHash": "b" * 64},
+        {"proofPlanId": "test"},
+    )

@@ -634,6 +634,9 @@
       "type": "object",
       "additionalProperties": false,
       "dependentRequired": {"originRef": ["sourceAssemblyPolicy", "importOutput"], "sourceAssemblyPolicy": ["originRef", "importOutput"], "importOutput": ["originRef", "sourceAssemblyPolicy"]},
+      "allOf": [
+        {"if": {"required": ["renderOutput"]}, "then": {"not": {"anyOf": [{"required": ["originRef"]}, {"required": ["sourceAssemblyPolicy"]}, {"required": ["importOutput"]}]}}}
+      ],
       "required": [
         "sources"
       ],
@@ -647,6 +650,16 @@
         "originRef": {"$ref": "avo.timeline-common.schema.json#/$defs/importOriginRef"},
         "sourceAssemblyPolicy": {"$ref": "avo.timeline-common.schema.json#/$defs/sourceAssemblyPolicy"},
         "importOutput": {"$ref": "avo.timeline-common.schema.json#/$defs/importOutput"},
+        "renderOutput": {
+          "type": "object", "additionalProperties": false,
+          "description": "Explicit picture canvas and exact clock for a sequential raw-source CMap, independent of import authority.",
+          "required": ["width", "height", "frameRate"],
+          "properties": {
+            "width": {"type": "integer", "minimum": 1},
+            "height": {"type": "integer", "minimum": 1},
+            "frameRate": {"$ref": "avo.timeline-common.schema.json#/$defs/timebase"}
+          }
+        },
         "sources": {
           "type": "array",
           "minItems": 1,

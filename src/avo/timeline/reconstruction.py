@@ -707,6 +707,22 @@ def _optional_state_entries(workspace: Any, raw_dir: Path) -> list[dict[str, Any
     return [_entry(raw_dir, path, "timeline-state") for path in paths if path.is_file()]
 
 
+def _review_artifact_refs(review_path: Path):
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+    evidence = review.get("evidence") or []
+    if isinstance(evidence, dict):
+        for artifact in evidence.values():
+            if not isinstance(artifact, dict) or not artifact.get("locator"):
+                raise ReconstructionError(
+                    f"invalid legacy review evidence: {review_path}"
+                )
+            yield artifact["locator"], artifact.get("sha256"), True
+        return
+    for item in evidence:
+        for artifact in item.get("artifacts") or []:
+            yield artifact.get("path"), artifact.get("sha256"), False
+
+
 def _review_entries(workspace: Any, raw_dir: Path) -> list[dict[str, Any]]:
     if not workspace.review_dir.is_dir():
         return []
@@ -721,28 +737,24 @@ def _review_entries(workspace: Any, raw_dir: Path) -> list[dict[str, Any]]:
         for path in sorted(workspace.review_dir.rglob(filename))
     ]
     referenced: dict[Path, str] = {}
-    for review_path in sorted(workspace.review_dir.rglob("review.json")):
-        review = json.loads(review_path.read_text(encoding="utf-8"))
-        for evidence in review.get("evidence") or []:
-            for artifact in evidence.get("artifacts") or []:
-                path = Path(str(artifact.get("path") or ""))
-                path = path if path.is_absolute() else raw_dir / path
-                path = path.resolve()
-                try:
-                    path.relative_to(workspace.review_dir.resolve())
-                except ValueError:
-                    continue
-                if not path.is_file():
-                    raise ReconstructionError(
-                        f"referenced review artifact is missing: {path}"
-                    )
-                actual = file_fingerprint(path)["sha256"]
-                expected = str(artifact.get("sha256") or "")
-                if expected and expected != actual:
-                    raise ReconstructionError(
-                        f"referenced review artifact changed: {path}"
-                    )
-                referenced[path] = actual
+    review_root = workspace.review_dir.resolve()
+    for review_path in sorted(review_root.rglob("review.json")):
+        for locator, expected, legacy in _review_artifact_refs(review_path):
+            path = (raw_dir / str(locator or "")).resolve()
+            if legacy and not path.is_relative_to(raw_dir):
+                raise ReconstructionError(
+                    f"legacy review artifact escapes project: {path}"
+                )
+            if not path.is_relative_to(raw_dir if legacy else review_root):
+                continue
+            if not path.is_file():
+                raise ReconstructionError(
+                    f"referenced review artifact is missing: {path}"
+                )
+            actual = file_fingerprint(path)["sha256"]
+            if expected and expected != actual:
+                raise ReconstructionError(f"referenced review artifact changed: {path}")
+            referenced[path] = actual
     existing = {Path(raw_dir / item["path"]).resolve() for item in entries}
     entries.extend(
         _entry(raw_dir, path, "review-raw-artifact")

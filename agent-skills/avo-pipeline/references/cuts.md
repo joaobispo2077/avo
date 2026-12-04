@@ -35,7 +35,7 @@ python -m avo.edl_timeline write-docs edit/edl.json
 
 Before writing `approval-gate.md` or asking the creator to watch:
 
-1. **Canonical lineage/projection validation** — CMap is raw-only, BMap basis is the exact approved cut, and generated EDL hash is current.
+1. **Canonical lineage/projection validation** — CMap is raw-only and the generated EDL hash is current. For the source-only cut proof, the native plan may exclude recorded stale maps from the previous cut. For a proof with inserts, BMap must still use the exact approved cut.
 2. **Local speech evidence** — transcript timestamps locate searches. Original
    audio, acoustic space, observed word edges and encoded checks establish safe
    selections; fades cannot recover speech that was removed.
