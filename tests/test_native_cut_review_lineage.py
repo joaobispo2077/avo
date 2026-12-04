@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
@@ -11,11 +12,13 @@ from avo.timeline.approval_service import (
 )
 from avo.timeline.cmap_service import CMapService
 from avo.timeline.contracts import content_hash, file_fingerprint
+from avo.timeline.lifecycle import LifecycleError
 from avo.timeline.materialize import (
     canonical_proof_media_inputs,
     materialize_proof_plan,
     render_proof_microproofs,
 )
+from avo.timeline.pipeline import TimelinePipeline
 from avo.timeline.proof_plan import ProofPlanCompiler, ProofPlanError
 from avo.timeline.store import atomic_write_json
 from test_initial_cut_proof_plan import build_request, setup_cut
@@ -88,7 +91,7 @@ def _revised_request_with_stale_bmap(workspace, source):
     return request
 
 
-def native_materialization(tmp_path, *, stale_bmap=False):
+def native_materialization(tmp_path, *, stale_bmap=False, activate=False):
     workspace, request, contract, source = setup_cut(tmp_path)
     sync = workspace.store("sync-map")
     revision = sync.revision(sync.load_index()["headRevisionId"])
@@ -109,12 +112,31 @@ def native_materialization(tmp_path, *, stale_bmap=False):
     compiler = ProofPlanCompiler(workspace)
     plan = compiler.compile(request, regression_contract=contract)
     inputs = canonical_proof_media_inputs(workspace, plan)
+    if activate:
+        workspace.pipeline_run_path = workspace.timeline_dir / "pipeline-run.json"
+        workspace.video_id = "video"
+        pipeline = TimelinePipeline(workspace)
+        pipeline.run_store.initialize(
+            run_id="run-video",
+            video_id="video",
+            provider="bishop",
+            project_path=tmp_path / "avo.project.json",
+        )
     gate = render_proof_microproofs(
         workspace=workspace,
         proof_plan=plan,
         media_inputs=inputs,
         render_port=Renderer(),
     )
+    if activate:
+        result = pipeline.build_proof_candidate(
+            proof_plan=plan,
+            microproof_gate=gate,
+            media_inputs=inputs,
+            render_port=Renderer(),
+            expected_active_snapshot_hash=None,
+        )
+        return workspace, plan, result, gate
     record = materialize_proof_plan(
         workspace=workspace,
         proof_plan=plan,
@@ -124,6 +146,148 @@ def native_materialization(tmp_path, *, stale_bmap=False):
     )
     record.pop("path")
     return workspace, plan, record, gate
+
+
+def test_native_initial_cut_retry_preserves_first_candidate_and_exact_lineage(tmp_path):
+    workspace, plan, initial, gate = native_materialization(tmp_path, activate=True)
+    pipeline = TimelinePipeline(workspace)
+    first = Path(initial["materialization"]["output"]["locator"])
+    result = pipeline.build_proof_candidate(
+        proof_plan=plan,
+        microproof_gate=gate,
+        media_inputs=canonical_proof_media_inputs(workspace, plan),
+        render_port=Renderer(),
+        expected_active_snapshot_hash=initial["candidateSnapshot"]["snapshotHash"],
+        retry=True,
+    )
+    record = result["materialization"]
+    second = Path(record["output"]["locator"])
+    assert str(first) == plan["output"]["path"]
+    assert second.parent == first.parent and second != first
+    assert first.read_bytes() == second.read_bytes()
+    assert record["retryAttemptId"] in second.name
+    assert record["proofPlanHash"] == plan["proofPlanHash"]
+    assert (
+        record["materializationId"] != initial["materialization"]["materializationId"]
+    )
+    assert result["candidateSnapshot"]["state"] == "rendered"
+    assert (
+        result["candidateSnapshot"]["supersedesSnapshotId"]
+        == initial["candidateSnapshot"]["snapshotId"]
+    )
+    assert pipeline.active_candidate_snapshot() == result["candidateSnapshot"]
+    record.pop("path")
+    require_native_cut_materialization(workspace, record, second)
+
+    counterfeit = first.with_name("different.mp4")
+    counterfeit.write_bytes(second.read_bytes())
+    record["output"] = file_fingerprint(counterfeit)
+    record["materializationHash"] = content_hash(
+        {k: v for k, v in record.items() if k != "materializationHash"}
+    )
+    with pytest.raises(ValueError, match="candidate path differs"):
+        require_native_cut_materialization(workspace, record, counterfeit)
+
+    attempt = "b" * 32
+    counterfeit = first.with_name(
+        f"proof-retry-{plan['proofPlanHash'][:12]}-{attempt}.mp4"
+    )
+    counterfeit.write_bytes(second.read_bytes())
+    record["retryAttemptId"] = attempt
+    record["output"] = file_fingerprint(counterfeit)
+    artifact_suffix = content_hash([record["output"]["sha256"], attempt])[:12]
+    record["materializationId"] = (
+        f"proof-build-{plan['proofPlanHash'][:12]}-{artifact_suffix}"
+    )
+    record["materializationHash"] = content_hash(
+        {k: v for k, v in record.items() if k != "materializationHash"}
+    )
+    with pytest.raises(ValueError, match="no immutable materialization"):
+        require_native_cut_materialization(workspace, record, counterfeit)
+
+
+def _bind_new_motion_request(pipeline):
+    pipeline.run_store.bind_motion_selection(
+        {
+            "engine": "hyperframes",
+            "source": "invocation",
+            "advanced": False,
+            "maskedChoices": [],
+            "resolutionHash": "a" * 64,
+        },
+        request_id="motion-new-request",
+        new_request=True,
+    )
+
+
+def test_native_initial_cut_retry_rejects_new_request_even_with_fresh_gate(tmp_path):
+    workspace, plan, initial, _ = native_materialization(tmp_path, activate=True)
+    pipeline = TimelinePipeline(workspace)
+    _bind_new_motion_request(pipeline)
+    inputs = canonical_proof_media_inputs(workspace, plan)
+    gate = render_proof_microproofs(
+        workspace=workspace,
+        proof_plan=plan,
+        media_inputs=inputs,
+        render_port=Renderer(),
+    )
+    with pytest.raises(ValueError, match="request scope"):
+        pipeline.build_proof_candidate(
+            proof_plan=plan,
+            microproof_gate=gate,
+            media_inputs=inputs,
+            render_port=Renderer(),
+            expected_active_snapshot_hash=initial["candidateSnapshot"]["snapshotHash"],
+            retry=True,
+        )
+    assert pipeline.active_candidate_snapshot() == initial["candidateSnapshot"]
+
+
+def test_native_initial_cut_retry_does_not_activate_after_request_changes_mid_render(
+    tmp_path,
+):
+    workspace, plan, initial, gate = native_materialization(tmp_path, activate=True)
+    pipeline = TimelinePipeline(workspace)
+
+    class ConcurrentRequestRenderer(Renderer):
+        def render_proof_plan(self, plan, output, *, window):
+            _bind_new_motion_request(pipeline)
+            return super().render_proof_plan(plan, output, window=window)
+
+    with pytest.raises(LifecycleError, match="request scope changed during render"):
+        pipeline.build_proof_candidate(
+            proof_plan=plan,
+            microproof_gate=gate,
+            media_inputs=canonical_proof_media_inputs(workspace, plan),
+            render_port=ConcurrentRequestRenderer(),
+            expected_active_snapshot_hash=initial["candidateSnapshot"]["snapshotHash"],
+            retry=True,
+        )
+    assert pipeline.active_candidate_snapshot() == initial["candidateSnapshot"]
+
+
+def test_native_retry_rechecks_scope_inside_activation_lock(tmp_path, monkeypatch):
+    workspace, plan, initial, gate = native_materialization(tmp_path, activate=True)
+    pipeline = TimelinePipeline(workspace)
+    next_snapshot_id = pipeline._next_snapshot_id
+    timestamp = pipeline.run_store.load()["updatedAt"]
+    monkeypatch.setattr(pipeline.run_store, "clock", lambda: timestamp)
+
+    def new_request_before_activation():
+        _bind_new_motion_request(pipeline)
+        return next_snapshot_id()
+
+    monkeypatch.setattr(pipeline, "_next_snapshot_id", new_request_before_activation)
+    with pytest.raises(LifecycleError, match="request scope changed during render"):
+        pipeline.build_proof_candidate(
+            proof_plan=plan,
+            microproof_gate=gate,
+            media_inputs=canonical_proof_media_inputs(workspace, plan),
+            render_port=Renderer(),
+            expected_active_snapshot_hash=initial["candidateSnapshot"]["snapshotHash"],
+            retry=True,
+        )
+    assert pipeline.active_candidate_snapshot() == initial["candidateSnapshot"]
 
 
 def test_native_cut_has_exact_cli_and_approval_dependencies_without_later_maps(

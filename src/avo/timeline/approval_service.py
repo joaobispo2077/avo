@@ -112,6 +112,41 @@ def _require_native_plan_binding(materialization, plan):
             )
 
 
+def _require_native_cut_output_path(workspace, materialization, plan, candidate):
+    import json
+
+    from .materialize import (
+        _proof_build_materialization_id,
+        proof_candidate_output_path,
+    )
+
+    attempt = materialization.get("retryAttemptId")
+    expected = proof_candidate_output_path(plan, attempt)
+    if Path(candidate).resolve() != expected.resolve():
+        raise ValueError("native cut candidate path differs from proof plan")
+    if "retryAttemptId" not in materialization:
+        return
+    if attempt is None or Path(candidate).absolute() != expected:
+        raise ValueError("native cut retry candidate must use its exact attempt path")
+    identity = _proof_build_materialization_id(plan, materialization["output"], attempt)
+    if materialization.get("materializationId") != identity:
+        raise ValueError("native cut retry materialization identity differs")
+    path = (
+        Path(workspace.timeline_dir)
+        / "materializations"
+        / "proof-plan"
+        / f"{identity}.json"
+    )
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("native cut retry has no immutable materialization") from exc
+    if stored != materialization:
+        raise ValueError(
+            "native cut retry materialization differs from the immutable record"
+        )
+
+
 def require_native_cut_materialization(workspace, materialization, candidate):
     """Verify native source-only lineage without requiring a legacy projection."""
     from .proof_plan import ProofPlanCompiler
@@ -127,8 +162,7 @@ def require_native_cut_materialization(workspace, materialization, candidate):
         or actual["sizeBytes"] != declared["sizeBytes"]
     ):
         raise ValueError("native cut candidate bytes differ from materialization")
-    if Path(candidate).resolve() != Path(plan["output"]["path"]).resolve():
-        raise ValueError("native cut candidate path differs from proof plan")
+    _require_native_cut_output_path(workspace, materialization, plan, candidate)
     if Path(declared["locator"]).resolve() != Path(candidate).resolve():
         raise ValueError("native cut output locator differs from candidate")
     _require_native_proof_gate(workspace, materialization, plan)

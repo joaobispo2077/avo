@@ -360,6 +360,7 @@
           "properties": {
             "replayedProbe": { "type": "boolean" },
             "replayedPasses": { "type": "integer", "minimum": 0 },
+            "scopedReplays": { "type": "integer", "minimum": 0 },
             "newPasses": { "type": "integer", "minimum": 0 },
             "newRequests": { "type": "integer", "minimum": 0 },
             "unknownTokenRequests": { "type": "integer", "minimum": 0 },

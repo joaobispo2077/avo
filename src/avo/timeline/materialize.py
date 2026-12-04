@@ -1626,6 +1626,121 @@ def _require_encoded_windows(workspace, plan, gate):
         )
 
 
+def proof_candidate_output_path(plan, retry_attempt_id=None):
+    """Derive an immutable sibling for an explicit initial cut retry."""
+    import re
+
+    planned = Path(plan["output"]["path"])
+    if retry_attempt_id is None:
+        return planned
+    if (
+        plan.get("checkpoint") != "cut-proof"
+        or not isinstance(retry_attempt_id, str)
+        or not re.fullmatch(r"[a-f0-9]{32}", retry_attempt_id)
+    ):
+        raise ValueError("invalid initial cut proof retry attempt")
+    path = planned.absolute().with_name(
+        f"proof-retry-{plan['proofPlanHash'][:12]}-{retry_attempt_id}{planned.suffix}"
+    )
+    if path == planned.absolute() or path.resolve() != path:
+        raise ValueError("initial cut proof retry output path is aliased")
+    return path
+
+
+def _proof_build_materialization_id(plan, output, retry_attempt_id=None):
+    from .contracts import content_hash
+
+    identity = output["sha256"]
+    if retry_attempt_id is not None:
+        identity = content_hash([identity, retry_attempt_id])
+    return f"proof-build-{plan['proofPlanHash'][:12]}-{identity[:12]}"
+
+
+def _require_retry_gate_scope(gate, scope):
+    if (
+        gate.get("schemaVersion") != _MICROPROOF_RESUME_SCHEMA
+        or gate.get("requestScope") != scope
+    ):
+        raise ValueError(
+            "initial cut proof retry requires the same current request scope"
+        )
+
+
+def _active_native_cut_record(workspace, plan, materialization_ref):
+    import json
+    import re
+
+    from .contracts import document_hash_excluding
+
+    identity = materialization_ref["artifactId"]
+    if not re.fullmatch(r"proof-build-[a-f0-9]{12}-[a-f0-9]{12}", identity):
+        raise ValueError("initial cut proof retry requires a native candidate")
+    path = (
+        Path(workspace.timeline_dir)
+        / "materializations"
+        / "proof-plan"
+        / f"{identity}.json"
+    )
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("cannot read the active native cut materialization") from exc
+    expected_record = {
+        "kind": "proof-plan",
+        "checkpoint": "cut-proof",
+        "proofPlanId": plan["proofPlanId"],
+        "proofPlanHash": plan["proofPlanHash"],
+        "materializationId": identity,
+        "materializationHash": materialization_ref["sha256"],
+    }
+    if not isinstance(record, dict) or (
+        any(record.get(key) != expected for key, expected in expected_record.items())
+        or record["materializationHash"]
+        != document_hash_excluding(record, "materializationHash")
+    ):
+        raise ValueError(
+            "active native materialization is not bound to the exact proof plan"
+        )
+    return record
+
+
+def initial_cut_retry_scope(workspace, plan, materialization_ref):
+    """Read the previous candidate's request basis, never its media or verdicts."""
+    import re
+
+    from .contracts import document_hash_excluding
+    from .proof_checkpoints import proof_request_scope
+
+    record = _active_native_cut_record(workspace, plan, materialization_ref)
+    digest = str(record.get("microproofGateHash") or "")
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("active native materialization lacks an exact microproof gate")
+    gate = _load_microproof_gate(
+        _owned_microproof_directory(workspace, plan) / f"gate-{digest[:12]}.json"
+    )
+    if (
+        gate.get("gateHash") != digest
+        or document_hash_excluding(gate, "gateHash") != digest
+        or gate.get("proofPlanHash") != plan["proofPlanHash"]
+    ):
+        raise ValueError("active native materialization's microproof gate was modified")
+    scope = proof_request_scope(workspace)
+    _require_retry_gate_scope(gate, scope)
+    return scope
+
+
+def _render_full_proof_candidate(port, plan, gate, attempt, scope):
+    output = proof_candidate_output_path(plan, attempt)
+    if attempt is not None:
+        _require_retry_gate_scope(gate, scope)
+        if output.exists():
+            raise ValueError("initial cut proof retry output already exists")
+    rendered = _proof_render(port, plan, output, window=None)
+    if attempt is not None:
+        proof_candidate_output_path(plan, attempt)
+    return rendered
+
+
 def materialize_proof_plan(
     *,
     workspace: Any,
@@ -1633,6 +1748,8 @@ def materialize_proof_plan(
     microproof_gate: dict[str, Any] | str | Path,
     media_inputs: dict[str, Any],
     render_port: Any | None = None,
+    retry_attempt_id: str | None = None,
+    retry_request_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a full candidate only after current required microproofs pass."""
     if isinstance(proof_plan, dict) and proof_plan.get("previewOnly"):
@@ -1669,15 +1786,15 @@ def materialize_proof_plan(
             workspace=workspace,
             render_port=port,
         )
-        output = Path(plan["output"]["path"])
-        rendered = _proof_render(port, plan, output, window=None)
+        rendered = _render_full_proof_candidate(
+            port, plan, gate, retry_attempt_id, retry_request_scope
+        )
     record = {
         "schemaVersion": "1.0.0",
         "kind": "proof-plan",
         "checkpoint": plan.get("checkpoint", "pre-master"),
-        "materializationId": (
-            f"proof-build-{plan['proofPlanHash'][:12]}-"
-            f"{rendered['output']['sha256'][:12]}"
+        "materializationId": _proof_build_materialization_id(
+            plan, rendered["output"], retry_attempt_id
         ),
         "proofPlanId": plan["proofPlanId"],
         "proofPlanHash": plan["proofPlanHash"],
@@ -1690,6 +1807,8 @@ def materialize_proof_plan(
         "createdAt": now_iso(),
         "materializationHash": "",
     }
+    if retry_attempt_id is not None:
+        record["retryAttemptId"] = retry_attempt_id
     if "soundMixReview" in rendered:
         record["soundMixReview"] = rendered["soundMixReview"]
     record["materializationHash"] = content_hash(

@@ -150,16 +150,26 @@ coverage and fresh final gates. Resumable gates carry their request scope;
 older fixed-window gates remain readable. Candidate approval remains exact
 and does not authorize reuse of earlier proof media as input.
 
+For an unapproved initial cut proof, explicit same-plan retry creates a new
+attempt-owned output without replacing the prior candidate. The materialization
+binds the attempt locator to the original plan and exact output bytes. The
+candidate snapshot remains compare-and-swap guarded and approval validates
+the immutable materialization before accepting an attempt locator.
+
 The native structured Watch endpoint stores content-addressed receipts for
 the exact candidate, review request/contract, capability probe and bounded
 paid pass. Per-unit fences prevent duplicate execution. A successful prior
 probe or pass is verified and reused; an ambiguous billable dispatch cannot
 be repeated automatically. Fresh decode and exact input validation still
 apply. Metered response usage is distinct from local revalidation and
-unknown usage. Reporting is not approval. A new candidate or a changed
-contract does not inherit old Watch pass results. Operator-managed legacy
-Watch and cross-candidate local measurement reuse remain outside this
-qualified recovery scope.
+unknown usage. A new native proof candidate can derive a fresh local pass
+result from a previous paid response only under the same verified plan and
+request. The pass key binds its exact ordered decoded images, frame clock,
+prompt, transcript content, bounded scope and attested backend contract. The
+new result points to the current decoded frames and an immutable record of
+the prior response. Overview passes and all whole-candidate gates remain
+candidate-specific. Operator-managed legacy Watch remains outside this
+qualified recovery scope. Reporting is not approval.
 
 CLI/runtime adapters supply identity through existing ports. The timeline
 checkpoint store does not import adapters, does not implement a second

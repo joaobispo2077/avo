@@ -371,6 +371,11 @@ def build_parser() -> argparse.ArgumentParser:
         item.add_argument("--media-input", action="append", default=[])
         if name == "build":
             item.add_argument("--microproof-gate")
+            item.add_argument(
+                "--retry",
+                action="store_true",
+                help="Rebuild an active unapproved initial cut proof under the same plan and request",
+            )
     proof_status = proof_sub.add_parser("status")
     _project_arg(proof_status)
     proof_status.add_argument("--proof-plan")
@@ -2491,6 +2496,7 @@ def _proof(args: argparse.Namespace) -> int:
             expected_active_snapshot_hash=(
                 active["snapshotHash"] if active is not None else None
             ),
+            retry=args.retry,
         )
         _emit(result)
         return 0

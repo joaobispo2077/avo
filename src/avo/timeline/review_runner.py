@@ -379,6 +379,75 @@ def _require_watch_request_current(workspace, scope, phase):
         )
 
 
+def _watch_local_dependencies(identity, request_scope, materialization, qc):
+    """Separate the verified canonical inputs from candidate-specific outputs."""
+    if not request_scope.get("runId") or not _is_verified_native_proof(
+        identity, materialization, qc
+    ):
+        return None
+    dependencies = identity["dependencies"]
+    candidate_outputs = {
+        "materialization",
+        "cutOutput",
+        "assembly-output",
+        "microproof-gate",
+    }
+    return {
+        key: value
+        for key, value in dependencies.items()
+        if key not in candidate_outputs
+    }
+
+
+def _is_verified_native_proof(identity, materialization, qc):
+    if not materialization or materialization.get("kind") != "proof-plan":
+        return False
+    plan = materialization.get("proofPlanHash")
+    output = materialization.get("output") or {}
+    evidence = qc.get("evidence") or []
+    return (
+        plan is not None
+        and plan == identity["dependencies"].get("proof-plan")
+        and output.get("sha256") == identity["sha256"]
+        and any(
+            (item.get("kind"), item.get("status")) == ("lineage", "pass")
+            for item in evidence
+        )
+    )
+
+
+def _watch_checkpoint_location(
+    review_dir, identity, request_scope, materialization, materialization_path, qc
+):
+    dependencies = (
+        _watch_local_dependencies(identity, request_scope, materialization, qc)
+        if materialization_path is not None
+        and (materialization or {}).get("checkpoint") == review_dir.name
+        else None
+    )
+    return {
+        "artifact_dir": review_dir / identity["sha256"][:12] / "watch",
+        "checkpoint_root": review_dir.absolute() / "watch-checkpoints"
+        if dependencies
+        else None,
+    }, dependencies
+
+
+def _watch_transcript_content(identity, transcript):
+    if transcript.get("sourceSha256") != identity["sha256"]:
+        return None
+    fields = (
+        "status",
+        "engine",
+        "engineVersion",
+        "model",
+        "language",
+        "words",
+        "findings",
+    )
+    return content_hash({key: transcript.get(key) for key in fields})
+
+
 def _normalized_watch_status(watch: dict[str, Any]) -> str:
     status = str(watch.get("status") or "pass")
     if status == "needs-human-judgment":
@@ -966,6 +1035,14 @@ class ReviewRunner:
                 transcript["status"] = boundary_review["status"]
         policy_payload, policy_context = _watch_policy_values(self.watch_policy)
         model_pin = _understand_model_pin(self.workspace)
+        locations, local_dependencies = _watch_checkpoint_location(
+            self.review_root / checkpoint,
+            identity,
+            request_scope,
+            materialization,
+            materialization_path,
+            qc,
+        )
         _require_watch_request_current(self.workspace, request_scope, "before")
         watch = self._call(
             "watch",
@@ -985,13 +1062,18 @@ class ReviewRunner:
                     "candidateIdentityHash": identity["identityHash"],
                     "candidateSha256": identity["sha256"],
                     "dependencies": identity["dependencies"],
+                    "localDependencies": local_dependencies,
                     "requestScope": request_scope,
+                    "renderProfile": render_profile,
+                    "transcriptContentSha256": _watch_transcript_content(
+                        identity, transcript
+                    ),
                 },
                 root=getattr(self.watch_policy, "working_directory", None),
-                artifact_dir=self.review_root
-                / checkpoint
-                / identity["sha256"][:12]
-                / "watch",
+                require_current_request=lambda: _require_watch_request_current(
+                    self.workspace, request_scope, "during"
+                ),
+                **locations,
             ),
             attempts,
         )
