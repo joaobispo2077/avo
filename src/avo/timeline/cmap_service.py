@@ -18,7 +18,13 @@ def _placed_diff_state(snapshot):
     layout = snapshot.get("layout") or {}
     settings = {
         key: snapshot[key]
-        for key in ("layoutMode", "sourceAssemblyPolicy", "importOutput", "originRef")
+        for key in (
+            "layoutMode",
+            "sourceAssemblyPolicy",
+            "importOutput",
+            "originRef",
+            "renderOutput",
+        )
         if key in snapshot
     }
     settings.update(
@@ -134,7 +140,10 @@ class CMapService:
     def _diff(
         parent: dict[str, Any] | None, child: dict[str, Any], reason: str
     ) -> list[dict[str, Any]]:
-        if "layout" in child or "layout" in (parent or {}):
+        if {"layout", "renderOutput"}.intersection(child) or {
+            "layout",
+            "renderOutput",
+        }.intersection(parent or {}):
             return _placed_diff(parent, child, reason)
         return stable_id_diff(
             parent,

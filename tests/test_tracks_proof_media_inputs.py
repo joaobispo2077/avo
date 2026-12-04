@@ -5,9 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from avo.timeline.contracts import file_fingerprint, validate_document
+from avo.timeline.contracts import content_hash, file_fingerprint, validate_document
 from avo.timeline.materialize import canonical_proof_media_inputs
-from avo.timeline.proof_plan import ProofPlanCompiler
+from avo.timeline.proof_plan import ProofPlanCompiler, ProofPlanError
+from avo.timeline.store import atomic_write_json
+from tests.test_initial_cut_proof_plan import build_request, builder_workspace
 from tests.test_proof_plan import (
     proof_request,
     regression_contract,
@@ -306,3 +308,161 @@ def test_explicit_legacy_tracks_ids_keep_their_existing_resolution(case, field):
         "mediaClass": "source",
         "ancestry": [],
     }
+
+
+def _stale_cut_plan(tmp_path):
+    workspace, snapshot = builder_workspace(tmp_path)
+    workspace.authority = "canonical"
+    sync_store = workspace.store("sync-map")
+    sync = sync_store.revision(sync_store.load_index()["headRevisionId"])
+    sync_store.approve(
+        sync["revisionId"], revision_hash=sync["contentHash"], candidate_hash="c" * 64
+    )
+    snapshot["syncRef"] = {
+        "artifactType": "sync-map",
+        "artifactId": sync_store.load_index()["artifactId"],
+        "revisionId": sync["revisionId"],
+        "contentSha256": sync["contentHash"],
+    }
+    build_request(workspace, snapshot)
+    parent = workspace.store("cmap").revision(
+        workspace.store("cmap").load_index()["headRevisionId"]
+    )
+    parent_type = "cmap"
+    for name in ("bmap", "tracks", "animation"):
+        parent = workspace.store(name).append_revision(
+            snapshot={"historical": name},
+            dependencies=[
+                {
+                    "artifactType": parent_type,
+                    "artifactId": workspace.store(parent_type).load_index()[
+                        "artifactId"
+                    ],
+                    "revisionId": parent["revisionId"],
+                    "contentSha256": parent["contentHash"],
+                }
+            ],
+            actor="test",
+            reason="earlier cut descendant",
+        )
+        parent_type = name
+    snapshot["segments"][0]["out"]["ticks"] = 900
+    request = build_request(workspace, snapshot)
+    for name in ("bmap", "tracks", "animation"):
+        workspace.store(name).set_active_state("stale", reason="CMap changed")
+    plan = ProofPlanCompiler(workspace).compile(
+        request, regression_contract=regression_contract()
+    )
+    return workspace, plan
+
+
+def test_cut_only_resolves_cmap_originals_without_consuming_stale_tracks(
+    tmp_path, monkeypatch
+):
+    workspace, plan = _stale_cut_plan(tmp_path)
+    indexes = {
+        name: workspace.store(name).load_index()
+        for name in ProofPlanCompiler.CANONICAL_ARTIFACTS
+    }
+
+    def forbidden_track_resolution(*args):
+        pytest.fail("excluded Tracks must not supply proof inputs")
+
+    monkeypatch.setattr(
+        "avo.timeline.materialize._matching_audio_track_origin",
+        forbidden_track_resolution,
+    )
+    inputs = canonical_proof_media_inputs(workspace, plan)
+    assert set(inputs) == {"camera-1", "camera-2"}
+    assert all(value["mediaClass"] == "source" for value in inputs.values())
+    assert all(value["ancestry"] == [] for value in inputs.values())
+    report = ProofPlanCompiler(workspace).preflight(
+        plan,
+        media_inputs=inputs,
+        tool_readiness={"proof-plan-executor": True, "ffmpeg": True},
+    )
+    assert report["status"] == "pass", report.get("blockers")
+    for name, index in indexes.items():
+        assert workspace.store(name).load_index() == index
+    for name in ("bmap", "tracks", "animation"):
+        assert plan["canonicalInputLock"]["excluded:" + name] == content_hash(
+            indexes[name]
+        )
+
+
+def test_absent_tracks_keep_existing_source_resolution(tmp_path, monkeypatch):
+    workspace, snapshot = builder_workspace(tmp_path)
+    request = build_request(workspace, snapshot)
+    plan = ProofPlanCompiler(workspace).compile(
+        request, regression_contract=regression_contract()
+    )
+
+    def unexpected_descriptor_resolution(*args):
+        pytest.fail("absent Tracks behavior must remain unchanged")
+
+    monkeypatch.setattr(
+        "avo.timeline.materialize._resolve_tracks_audio_inputs",
+        unexpected_descriptor_resolution,
+    )
+    assert set(canonical_proof_media_inputs(workspace, plan)) == {
+        "camera-1",
+        "camera-2",
+    }
+
+
+@pytest.mark.parametrize("name", ["bmap", "tracks", "animation"])
+def test_cmap_only_resolution_rechecks_every_excluded_index(tmp_path, name):
+    workspace, plan = _stale_cut_plan(tmp_path)
+    store = workspace.store(name)
+    index = store.load_index()
+    index["stateReason"] = "concurrent index change"
+    atomic_write_json(store.path, index)
+    with pytest.raises(ProofPlanError):
+        canonical_proof_media_inputs(workspace, plan)
+
+
+@pytest.mark.parametrize("checkpoint", ["motion-proof", "pre-master", "deliver"])
+def test_excluded_tracks_do_not_enable_source_only_resolution_at_later_stages(
+    tmp_path, checkpoint
+):
+    workspace, plan = _stale_cut_plan(tmp_path)
+    plan["checkpoint"] = checkpoint
+    with pytest.raises(ProofPlanError):
+        canonical_proof_media_inputs(workspace, plan)
+
+
+@pytest.mark.parametrize("change", ["path", "hash", "class", "ancestry", "unowned-id"])
+def test_excluded_tracks_cannot_rebind_cmap_audio_identity(tmp_path, change):
+    workspace, plan = _stale_cut_plan(tmp_path)
+    parameters = plan["audioGraph"]["operations"][0]["parameters"]
+    source = parameters["source"]
+    if change == "path":
+        other = workspace.raw_dir / "copy.mkv"
+        other.write_bytes((workspace.raw_dir / "camera.mkv").read_bytes())
+        source["locator"] = str(other)
+    elif change == "hash":
+        source["sha256"] = "0" * 64
+    elif change == "class":
+        source["mediaClass"] = "proof"
+    elif change == "ancestry":
+        source["ancestry"] = [{"mediaClass": "preview"}]
+    else:
+        parameters["sourceId"] = "stale-tracks-only-id"
+        plan["canonicalInputLock"]["source:stale-tracks-only-id"] = source["sha256"]
+    with pytest.raises((ProofPlanError, ValueError)):
+        canonical_proof_media_inputs(workspace, plan)
+
+
+def test_cmap_only_resolution_cannot_admit_a_generated_lock(tmp_path):
+    workspace, plan = _stale_cut_plan(tmp_path)
+    plan["canonicalInputLock"]["generated:old-overlay"] = "a" * 64
+    with pytest.raises((ProofPlanError, ValueError)):
+        canonical_proof_media_inputs(workspace, plan)
+
+
+@pytest.mark.parametrize("key", ["tracks", "absent:tracks"])
+def test_cmap_only_resolution_rejects_conflicting_tracks_locks(tmp_path, key):
+    workspace, plan = _stale_cut_plan(tmp_path)
+    plan["canonicalInputLock"][key] = plan["canonicalInputLock"]["excluded:tracks"]
+    with pytest.raises(ProofPlanError):
+        canonical_proof_media_inputs(workspace, plan)

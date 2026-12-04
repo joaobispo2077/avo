@@ -314,8 +314,21 @@ class ProofPlanCompiler:
             and index.get("activeState") == "valid"
         )
 
+    def _optional_cut_lock(self, artifact_type, checkpoint):
+        if (
+            checkpoint != "cut-proof"
+            or artifact_type not in self.CUT_OPTIONAL_ARTIFACTS
+        ):
+            return None
+        index = self.workspace.store(artifact_type).load_index()
+        if self._empty_index(index):
+            return {f"absent:{artifact_type}": content_hash(index)}
+        if index.get("activeState") == "stale" and index.get("headRevisionId"):
+            return {f"excluded:{artifact_type}": content_hash(index)}
+        return None
+
     def _canonical_lock(
-        self, source_fingerprints: dict[str, str], *, checkpoint: str
+        self, source_fingerprints: dict[str, str], *, checkpoint: str, request=None
     ) -> dict[str, str]:
         if not source_fingerprints:
             raise ProofPlanError(
@@ -325,14 +338,10 @@ class ProofPlanCompiler:
             )
         lock: dict[str, str] = {}
         for artifact_type in self.CANONICAL_ARTIFACTS:
-            if (
-                checkpoint == "cut-proof"
-                and artifact_type in self.CUT_OPTIONAL_ARTIFACTS
-            ):
-                index = self.workspace.store(artifact_type).load_index()
-                if self._empty_index(index):
-                    lock[f"absent:{artifact_type}"] = content_hash(index)
-                    continue
+            optional = self._optional_cut_lock(artifact_type, checkpoint)
+            if optional is not None:
+                lock.update(optional)
+                continue
             index = self.workspace.require_active(artifact_type)
             revision = self.workspace.store(artifact_type).revision(
                 index["headRevisionId"]
@@ -340,7 +349,353 @@ class ProofPlanCompiler:
             lock[artifact_type] = str(revision["contentHash"])
         for source_id, sha256 in sorted(source_fingerprints.items()):
             lock[f"source:{source_id}"] = str(sha256)
+        if any(key.startswith("excluded:") for key in lock):
+            self.require_excluded_cut_descendant(
+                {**(request or {}), "canonicalInputLock": lock}, "tracks"
+            )
         return lock
+
+    def _previous_cmap_hashes(self):
+        store = self.workspace.store("cmap")
+        head = store.revision(self.workspace.require_active("cmap")["headRevisionId"])
+        ancestors = {}
+        parent = head.get("parentRevisionId")
+        while parent is not None:
+            if parent in ancestors:
+                raise ValueError("CMap revision ancestry contains a cycle")
+            revision = store.revision(parent)
+            ancestors[parent] = revision["contentHash"]
+            parent = revision.get("parentRevisionId")
+        return ancestors
+
+    def _historical_cut_basis(self, artifact_type, revision_id, ancestors, seen):
+        identity = (artifact_type, revision_id)
+        if identity in seen:
+            raise ValueError("Excluded descendant basis contains a cycle")
+        revision = self.workspace.store(artifact_type).revision(revision_id)
+        found = False
+        for dependency in revision.get("dependencies") or []:
+            name = dependency["artifactType"]
+            if name not in ("cmap", *self.CUT_OPTIONAL_ARTIFACTS):
+                continue
+            store = self.workspace.store(name)
+            parent = store.revision(dependency["revisionId"])
+            if (
+                dependency["artifactId"] != store.load_index()["artifactId"]
+                or dependency["contentSha256"] != parent["contentHash"]
+            ):
+                raise ValueError(
+                    "Excluded descendant basis does not match its revision"
+                )
+            if name == "cmap":
+                if ancestors.get(parent["revisionId"]) != parent["contentHash"]:
+                    raise ValueError(
+                        "Excluded descendant is not based on a previous CMap"
+                    )
+                found = True
+            else:
+                found = (
+                    self._historical_cut_basis(
+                        name, parent["revisionId"], ancestors, seen | {identity}
+                    )
+                    or found
+                )
+        return found
+
+    @staticmethod
+    def _audio_span_contained(node, original):
+        source, output = node["sourceRange"], node["outputRange"]
+        old_source, old_output = original["sourceRange"], original["outputRange"]
+        rate, old_rate = node["sourceSampleRate"], original["sourceSampleRate"]
+        return (
+            node["targetSampleRate"] == original["targetSampleRate"]
+            and 0 <= source["startSample"] < source["endSampleExclusive"]
+            and old_output["startSample"]
+            <= output["startSample"]
+            < output["endSampleExclusive"]
+            <= old_output["endSampleExclusive"]
+            and Fraction(source["startSample"], rate)
+            >= Fraction(old_source["startSample"], old_rate)
+            and Fraction(source["endSampleExclusive"], rate)
+            <= Fraction(old_source["endSampleExclusive"], old_rate)
+        )
+
+    @staticmethod
+    def _audio_span_clock_matches(node, original):
+        source, output = node["sourceRange"], node["outputRange"]
+        old_source, old_output = original["sourceRange"], original["outputRange"]
+        rate, old_rate = node["sourceSampleRate"], original["sourceSampleRate"]
+        target = node["targetSampleRate"]
+        tolerance = Fraction(1, rate) + Fraction(1, target)
+        source_offset = Fraction(source["startSample"], rate) - Fraction(
+            old_source["startSample"], old_rate
+        )
+        output_offset = Fraction(
+            output["startSample"] - old_output["startSample"], target
+        )
+        duration = Fraction(source["endSampleExclusive"] - source["startSample"], rate)
+        output_duration = Fraction(
+            output["endSampleExclusive"] - output["startSample"], target
+        )
+        original_quantization = abs(
+            Fraction(
+                old_source["endSampleExclusive"] - old_source["startSample"], old_rate
+            )
+            - Fraction(
+                old_output["endSampleExclusive"] - old_output["startSample"], target
+            )
+        )
+        return (
+            abs(source_offset - output_offset) <= tolerance
+            and abs(duration - output_duration) <= original_quantization + tolerance
+        )
+
+    def _source_cut_audio_span(self, node, source_id, expected):
+        trims = {
+            op["parameters"]["nodeId"]: op["parameters"]["sourceId"]
+            for op in expected["audioGraph"]["operations"]
+            if op["kind"] == "trim"
+        }
+        for original in expected["audioGraph"]["nodes"]:
+            if trims.get(original["nodeId"]) != source_id:
+                continue
+            if self._audio_span_contained(
+                node, original
+            ) and self._audio_span_clock_matches(node, original):
+                return True
+        return False
+
+    @staticmethod
+    def _original_audio_nodes(graph):
+        nodes = {node["nodeId"]: node for node in graph["nodes"]}
+        if len(nodes) != len(graph["nodes"]) or any(
+            node["kind"] not in {"source", "ambience", "bus"} for node in nodes.values()
+        ):
+            raise ValueError("Excluded cut audio must use original source nodes")
+        return nodes
+
+    @staticmethod
+    def _original_audio_origin_matches(source, original):
+        return (
+            original is not None
+            and {k: v for k, v in source.items() if k != "streamIndex"}
+            == {k: v for k, v in original.items() if k != "streamIndex"}
+            and type(source.get("streamIndex")) is int
+            and source["streamIndex"] >= 0
+        )
+
+    def _require_source_audio_trim(self, operation, nodes, origins, trimmed, expected):
+        parameters = operation["parameters"]
+        identity, source_id = parameters["nodeId"], parameters["sourceId"]
+        if (
+            identity in trimmed
+            or identity not in nodes
+            or not self._original_audio_origin_matches(
+                parameters["source"], origins.get(source_id)
+            )
+            or operation["range"] != nodes[identity]["outputRange"]
+            or not self._source_cut_audio_span(nodes[identity], source_id, expected)
+        ):
+            raise ValueError("Excluded cut audio trim differs from retained originals")
+        trimmed.add(identity)
+
+    @staticmethod
+    def _require_source_audio_events(events, nodes):
+        for event in events:
+            node = nodes.get((event.get("audio") or {}).get("nodeId"))
+            if (
+                event.get("role") != "source-audio"
+                or node is None
+                or node["kind"] not in {"source", "ambience"}
+                or event.get("sourceRange") != node["sourceRange"]
+                or event.get("entryEffectIds")
+            ):
+                raise ValueError(
+                    "Excluded cut events must retain original source audio"
+                )
+
+    @staticmethod
+    def _has_generated_audio_reference(value):
+        if isinstance(value, dict):
+            if {"generatedAudioRef", "generatedAssetRef", "inputLockRef"}.intersection(
+                value
+            ):
+                return True
+            return any(
+                ProofPlanCompiler._has_generated_audio_reference(v)
+                for v in value.values()
+            )
+        if isinstance(value, list):
+            return any(
+                ProofPlanCompiler._has_generated_audio_reference(v) for v in value
+            )
+        return False
+
+    def _require_source_cut_audio(self, execution, expected):
+        graph = execution["audioGraph"]
+        if self._has_generated_audio_reference(graph):
+            raise ValueError("Excluded cut cannot consume generated audio references")
+        nodes = self._original_audio_nodes(graph)
+        origins = {
+            op["parameters"]["sourceId"]: op["parameters"]["source"]
+            for op in expected["audioGraph"]["operations"]
+            if op["kind"] == "trim"
+        }
+        trimmed = set()
+        for operation in graph["operations"]:
+            if operation["kind"] != "trim":
+                continue
+            self._require_source_audio_trim(
+                operation, nodes, origins, trimmed, expected
+            )
+        if trimmed != {k for k, node in nodes.items() if node["kind"] != "bus"}:
+            raise ValueError("Excluded cut audio nodes require exact original trims")
+        self._require_source_audio_events(execution.get("events") or [], nodes)
+
+    def _preview_cut_snapshot(self, execution):
+        from .cutting_contracts import selection_graph_hash
+        from .cutting_service import CuttingService, consolidate_removals
+
+        binding = execution["validationPlan"]["cutting"]
+        if binding.get("required") is not True:
+            raise ValueError("Source-cut preview requires a cutting proposal binding")
+        service = CuttingService(self.workspace)
+        ref, proposal = service._proposal(binding["proposalRef"])
+        original = service._current()["snapshot"]
+        decisions = service._decisions(ref)
+        selected = service._selected_edits(proposal, decisions, include_undecided=True)
+        # A direct editorial preview may precede its decision; it grants no approval.
+        direct = (
+            proposal["edits"]
+            if len(proposal["edits"]) == 1 and not decisions
+            else selected
+        )
+        for edits in (selected, direct):
+            snapshot = consolidate_removals(original, edits)
+            if selection_graph_hash(snapshot) == binding["graphHash"]:
+                service._revalidate_protections(original, edits)
+                snapshot.pop("cuttingRef", None)
+                snapshot.pop("protectionRef", None)
+                return snapshot
+        raise ValueError("Source-cut preview differs from its cutting proposal")
+
+    def _source_cut_expected(self, execution):
+        from .initial_cut import (
+            _sequential_cut_proof_request,
+            initial_cut_proof_request,
+        )
+
+        output = execution["output"]
+        options = {
+            "iteration_id": execution["iterationId"],
+            "output": Path(output["path"]),
+            "frame_rate": output["frameRate"],
+            "width": output["width"],
+            "height": output["height"],
+            "sample_rate": output["audioSampleRate"],
+        }
+        if execution.get("previewOnly") is True:
+            return _sequential_cut_proof_request(
+                self.workspace, self._preview_cut_snapshot(execution), **options
+            )
+        return initial_cut_proof_request(
+            self.workspace,
+            import_approximation=execution.get("importApproximation"),
+            **options,
+        )
+
+    def _require_source_cut_execution(self, execution):
+        expected = self._source_cut_expected(execution)
+        picture = deepcopy(execution["videoGraph"])
+        for operation in picture.get("operations") or []:
+            operation.pop("implementationId", None)
+        lock = execution["canonicalInputLock"]
+        sources = {
+            k.removeprefix("source:"): v
+            for k, v in lock.items()
+            if k.startswith("source:")
+        }
+        if (
+            picture != expected["videoGraph"]
+            or sources != expected["sourceFingerprints"]
+        ):
+            raise ValueError(
+                "Excluded cut must preserve the exact current CMap picture and originals"
+            )
+        if any(
+            key.startswith(("generated:", "generated-still:", "generated-audio:"))
+            for key in lock
+        ):
+            raise ValueError("Excluded cut cannot consume generated media")
+        self._require_source_cut_audio(execution, expected)
+
+    def _excluded_cut_types(self, plan):
+        lock = plan.get("canonicalInputLock") or {}
+        excluded = {
+            key.removeprefix("excluded:") for key in lock if key.startswith("excluded:")
+        }
+        if excluded and (
+            plan.get("checkpoint") != "cut-proof"
+            or not excluded.issubset(self.CUT_OPTIONAL_ARTIFACTS)
+        ):
+            raise ValueError("Only source-cut descendants may be excluded")
+        return excluded
+
+    def _require_current_cut_authority(self, lock):
+        from .cmap_service import CMapService
+
+        if getattr(self.workspace, "authority", None) != "canonical":
+            raise ValueError("Excluded cut requires canonical workspace authority")
+        revisions = {}
+        for name in ("cmap", "sync-map"):
+            index = self.workspace.require_active(name)
+            revisions[name] = self.workspace.store(name).revision(
+                index["headRevisionId"]
+            )
+            if lock.get(name) != revisions[name]["contentHash"]:
+                raise ValueError(f"Excluded cut has a stale {name} lock")
+        if (
+            revisions["cmap"]["snapshot"].get("syncRef")
+            != CMapService(self.workspace)._sync_basis()
+        ):
+            raise ValueError(
+                "Excluded cut requires the exact approved current Sync basis"
+            )
+
+    def _require_excluded_cut_index(self, name, lock, ancestors):
+        index = self.workspace.store(name).load_index()
+        if (
+            name in lock
+            or f"absent:{name}" in lock
+            or index.get("activeState") != "stale"
+            or not index.get("headRevisionId")
+            or content_hash(index) != lock[f"excluded:{name}"]
+            or not self._historical_cut_basis(
+                name, index["headRevisionId"], ancestors, set()
+            )
+        ):
+            raise ValueError(f"Excluded {name} state or previous-cut basis changed")
+
+    def require_excluded_cut_descendant(self, plan, artifact_type):
+        """Validate every excluded descendant state; never treat stale as absent."""
+        lock = plan.get("canonicalInputLock") or {}
+        try:
+            excluded = self._excluded_cut_types(plan)
+            if not excluded:
+                return False
+            self._require_current_cut_authority(lock)
+            ancestors = self._previous_cmap_hashes()
+            for name in sorted(excluded):
+                self._require_excluded_cut_index(name, lock, ancestors)
+            self._require_source_cut_execution(plan)
+        except (KeyError, TypeError, ValueError, RuntimeError) as error:
+            raise ProofPlanError(
+                "PROOF_REVISION_STALE",
+                str(error),
+                "Compile a source-only cut proof from current CMap/Sync and exact descendant states",
+                entity_ref=artifact_type,
+            ) from error
+        return artifact_type in excluded
 
     def _camera_operations(self, request, checkpoint, lock):
         if checkpoint == "cut-proof":
@@ -724,7 +1079,9 @@ class ProofPlanCompiler:
             )
         checkpoint = str(request.get("checkpoint", "pre-master"))
         lock = self._canonical_lock(
-            dict(request.get("sourceFingerprints") or {}), checkpoint=checkpoint
+            dict(request.get("sourceFingerprints") or {}),
+            checkpoint=checkpoint,
+            request=request,
         )
         camera_operations = self._camera_operations(request, checkpoint, lock)
         request.setdefault("videoGraph", {}).setdefault("operations", []).extend(
@@ -891,7 +1248,13 @@ class ProofPlanCompiler:
     def _canonical_preflight(self, plan: dict[str, Any]) -> list[dict[str, Any]]:
         blockers = []
         lock = plan.get("canonicalInputLock") or {}
+        try:
+            self.require_excluded_cut_descendant(plan, "tracks")
+        except ProofPlanError as error:
+            blockers.append(error.to_dict())
         for artifact_type in self.CANONICAL_ARTIFACTS:
+            if f"excluded:{artifact_type}" in lock:
+                continue
             absent_key = f"absent:{artifact_type}"
             if absent_key in lock:
                 valid_absence = self._absence_matches(plan, artifact_type, lock)

@@ -67,3 +67,42 @@ the returned immutable gate. The microproof gate establishes execution and
 coverage, not an editorial or listening approval. Review the exact candidate
 with transcription, Watch, continuous inspection and listening before requesting
 human approval. Neither previous proofs nor delivery exports are input media.
+
+## Resume after a failure
+
+Retry the same `avo proof microproof` invocation with the same active request
+and compiled plan. Resume has no minimum timeline length. Successfully verified
+windows in completed batches are retained. The retry verifies the retained files, renders missing or failed
+windows, and runs the required final source and gate checks. Work interrupted
+before its batch passes its exact closing checks is not certified. A changed
+plan, request or relevant runtime starts fresh checkpoint work.
+
+If a failed initial cut proof was already built, rebuild from the current
+canonical inputs after correcting the execution fault. Use the same plan and
+current microproof gate with `avo proof build --retry` while the candidate is
+still open for review. AVO renders a separate output, keeps the previous candidate for
+comparison, and does not reuse it as picture or audio. A retry does not carry
+the prior candidate's approval or change the plan. This is a fresh full encode,
+with recovery applying to the proof and review checks. The older and supplied
+microproof gates must both be request-bound and belong to the same request.
+If the pipeline paused on a review blocker, record the recovery and resume
+the run before submitting the new candidate for approval.
+
+When reviewing the same exact candidate through the native structured Watch
+endpoint, validated passes and the verified capability probe can be reused.
+The report distinguishes new and reused requests and reports provider usage
+only when available. If a paid request may have reached the endpoint without
+a verifiable response, Watch blocks another automatic call and identifies
+the unresolved dispatch. Inspect the matching request before deciding how
+to proceed.
+
+After a local repair produces different candidate bytes, the native endpoint
+can reuse bounded visual passes when the plan and request are unchanged and
+the endpoint identifies its backend. AVO verifies the backend for the new
+candidate, decodes the current samples and hashes what each pass actually sees.
+It submits passes whose images or review inputs
+changed, reuses the others with current-candidate evidence, and still runs the
+overview and required exact-candidate QC. For example, on a 20-frame timeline a
+correction to one of two independent local passes only reopens the affected
+local pass. Multiple windows in one pass are checked together. Existing source
+provenance and creator approval are unchanged.

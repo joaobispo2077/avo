@@ -4,6 +4,8 @@ import re
 from copy import deepcopy
 from math import isfinite
 
+from avo.audio_restoration import validate_dialogue_noise_policy
+
 from .contracts import ContractError, canonical_json_bytes
 from .import_layout import audio_sample_ranges
 
@@ -60,7 +62,9 @@ def _index(records, key):
 def _adjustment_shape(item):
     _require(isinstance(item, dict), "source mix adjustment must be an object")
     _require(
-        _REQUIRED <= item.keys() <= _REQUIRED | {"peakCeilingDeltaDb"},
+        _REQUIRED
+        <= item.keys()
+        <= _REQUIRED | {"peakCeilingDeltaDb", "dialogueNoiseReductionPolicy"},
         "source mix adjustment fields differ",
     )
     for key in ("placementId", "sourceId"):
@@ -199,6 +203,16 @@ def validate_source_mix_adjustments(cmap_snapshot, adjustments):
             )
             seen.add(adjustment["placementId"])
             item, _ = _canonical_target(cmap_snapshot, adjustment)
+            if "dialogueNoiseReductionPolicy" in adjustment:
+                selection = item["routing"]["audioSelection"]
+                mapping = selection["channels"]
+                if selection["outputLayout"] == "dual-mono":
+                    mapping = [mapping[0], mapping[0]]
+                validate_dialogue_noise_policy(
+                    adjustment["dialogueNoiseReductionPolicy"],
+                    selection["streamIndex"],
+                    mapping,
+                )
             parameters = {"gainDb": item.get("gainDb", 0)}
             if "audioPeakCeilingDbfs" in item:
                 parameters["peakCeilingDbfs"] = item["audioPeakCeilingDbfs"]
@@ -374,8 +388,23 @@ def _unique_actual_contribution(graph, nodes, node, base_operations):
     )
 
 
+def _expected_noise_operations(base_operations, policy):
+    result = deepcopy(base_operations)
+    if policy is not None:
+        trim = next(op for op in result if op["kind"] == "trim")
+        trim["parameters"]["dialogueNoiseReductionPolicy"] = policy
+    return result
+
+
 def _check_actual(
-    graph, nodes, node, base_operations, base_gain, expected, require_applied
+    graph,
+    nodes,
+    node,
+    base_operations,
+    base_gain,
+    expected,
+    require_applied,
+    noise_policy=None,
 ):
     node_id = node["nodeId"]
     _require(
@@ -386,10 +415,13 @@ def _check_actual(
     operations = _node_operations(graph, node_id)
     gains = [op for op in operations if op["kind"] == "gain"]
     _require(len(gains) <= 1, "duplicate actual gain for source mix target")
+    expected_operations = _expected_noise_operations(
+        base_operations, noise_policy if require_applied else None
+    )
     _require(
         _same(
             [op for op in operations if op["kind"] != "gain"],
-            [op for op in base_operations if op["kind"] != "gain"],
+            [op for op in expected_operations if op["kind"] != "gain"],
         ),
         "actual source mix trim/resample/native operations differ from BASE",
     )
@@ -442,8 +474,24 @@ def apply_source_mix_adjustments(
         seen.add(node["nodeId"])
         expected = _expected_gain(node, gain, adjustment)
         _check_actual(
-            result, actual_nodes, node, operations, gain, expected, require_applied
+            result,
+            actual_nodes,
+            node,
+            operations,
+            gain,
+            expected,
+            require_applied,
+            adjustment.get("dialogueNoiseReductionPolicy"),
         )
         if not require_applied:
             _install_gain(result, node, gain, expected)
+            if "dialogueNoiseReductionPolicy" in adjustment:
+                trim = next(
+                    op
+                    for op in _node_operations(result, node["nodeId"])
+                    if op["kind"] == "trim"
+                )
+                trim["parameters"]["dialogueNoiseReductionPolicy"] = deepcopy(
+                    adjustment["dialogueNoiseReductionPolicy"]
+                )
     return result

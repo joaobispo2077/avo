@@ -159,6 +159,42 @@ def test_existing_microphone_gain_and_ceiling_are_relative_to_base(assembly):
     assert _apply(assembly, [adjustment], graph=graph, require_applied=True) == expected
 
 
+def test_source_noise_policy_is_canonical_once_and_routing_bound(assembly):
+    snapshot, base = assembly
+    policy = {
+        "mode": "afftdn",
+        "role": "presenter-dialogue",
+        "strengthPercent": 70,
+        "streamIndex": 1,
+        "channelIndex": 0,
+        "approvedByUser": True,
+    }
+    adjustment = _adjustment(
+        snapshot,
+        "microphone",
+        gainDeltaDb=1.5,
+        peakCeilingDeltaDb=1.5,
+        dialogueNoiseReductionPolicy=policy,
+    )
+    result = _apply(assembly, [adjustment])
+    trim = next(
+        op
+        for op in result["operations"]
+        if op["kind"] == "trim" and op["parameters"]["nodeId"] == "audio-source-0002"
+    )
+    assert trim["parameters"]["dialogueNoiseReductionPolicy"] == policy
+    assert _apply(assembly, [adjustment], graph=result, require_applied=True) == result
+    with pytest.raises(SourceMixError):
+        _apply(assembly, [adjustment], graph=result)
+    trim["parameters"]["dialogueNoiseReductionPolicy"]["strengthPercent"] = 50
+    with pytest.raises(SourceMixError):
+        _apply(assembly, [adjustment], graph=result, require_applied=True)
+    policy["streamIndex"] = 2
+    with pytest.raises(SourceMixError):
+        _apply(assembly, [adjustment])
+    assert "dialogueNoiseReductionPolicy" not in base["operations"][0]["parameters"]
+
+
 def test_two_windows_of_same_source_bind_distinct_nodes(assembly):
     snapshot, _ = assembly
     graph = _apply(

@@ -153,6 +153,15 @@ microproof evidence blocks the full render. `/avo.pipeline` status must report
 the plan hash, preflight state, microproof gate hash, blockers, and the minimum
 remediation without claiming that a complete render started.
 
+For the same plan and request, resume missing or failed microproof windows
+without repeating verified work. There is no minimum timeline length. After
+correcting a render fault on an unapproved initial cut candidate, use
+`avo proof build --retry` with the same plan and current request-bound gate.
+Keep the prior candidate as comparison evidence only. Review the new candidate
+and allow native Watch to reuse only those local passes whose actual inputs
+still match. Overview, technical QC and approval remain candidate-specific.
+See [initial cut proof execution](../../docs/initial-cut-proof-execution.md).
+
 ## Optional artistic start
 
 Accept `--direction none|builtin:<id>@<version>|provider:<id>@r0001|references`, `--brief-context <json>` and repeatable `--direction-reference <descriptor-json>`. Delegate to native pipeline run/briefstart. No selector on an unbound project means raw startup; omission on a bound project retains its exact selected brief. A requested change stays proposed until an exact project decision; never auto-accept or silently choose latest. Present up to three material context questions and two or three concrete options (or a justified singleton), with the complete short view at most 600 visible words.

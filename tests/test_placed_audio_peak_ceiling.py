@@ -56,3 +56,30 @@ def test_picture_placement_cannot_request_audio_peak_processing():
     snapshot["layout"]["placements"][0]["audioPeakCeilingDbfs"] = -4.5
     with pytest.raises(LayoutError):
         validate_layout(snapshot)
+
+
+def test_placed_source_projects_explicit_microphone_noise_policy(tmp_path):
+    snapshot = tail_snapshot()
+    item = snapshot["layout"]["placements"][0]
+    selection = item["routing"]["audioSelection"]
+    selection.update(channels=[0], outputLayout="dual-mono")
+    policy = {
+        "mode": "afftdn",
+        "role": "presenter-dialogue",
+        "strengthPercent": 50,
+        "streamIndex": selection["streamIndex"],
+        "channelIndex": 0,
+        "approvedByUser": True,
+    }
+    source = {
+        **snapshot["sources"][0],
+        "locator": str(tmp_path / "raw.wav"),
+        "streamMetadata": {"dialogueNoiseReductionPolicy": policy},
+    }
+    _, operations = _audio_source(
+        item, source, SimpleNamespace(raw_dir=tmp_path), 1, None
+    )
+    assert operations[0]["parameters"]["dialogueNoiseReductionPolicy"] == policy
+    policy["streamIndex"] += 1
+    with pytest.raises(ValueError):
+        _audio_source(item, source, SimpleNamespace(raw_dir=tmp_path), 1, None)
