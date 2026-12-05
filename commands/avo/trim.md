@@ -1,5 +1,9 @@
 # /avo.trim Command
 
+The analysis summary can include `coverage.retakes`. `advisoryCount` counts
+Retake V2 suggestions contained in the referenced analysis, not edits.
+`detector: legacy-v1` still governs actionable retake proposals.
+
 **Timeline integration:** Owns
 
 ## Workflow guidance
