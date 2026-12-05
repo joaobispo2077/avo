@@ -12,7 +12,12 @@ from .import_layout import (
     seconds,
     validate_layout,
 )
-from .initial_cut import _native_sample_rate, _resample_operation, _source_selection
+from .initial_cut import (
+    _dialogue_noise_parameters,
+    _native_sample_rate,
+    _resample_operation,
+    _source_selection,
+)
 
 
 def _boundary(value, rate):
@@ -160,6 +165,9 @@ def _audio_source(item, source, workspace, ordinal, probe):
                 "source": _media(source, workspace, selection["streamIndex"]),
                 "fadeInSamples": 0,
                 "fadeOutSamples": 0,
+                **_dialogue_noise_parameters(
+                    source.get("streamMetadata") or {}, selection, mapping
+                ),
             },
         },
         *_resample_operation(ordinal, node_id, native_rate, 48000, output_range),

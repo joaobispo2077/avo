@@ -10,20 +10,77 @@ from .cutting_contracts import selected_source_range as _segment_range
 from .cutting_retakes import group_retakes, select_retake
 
 
+def _repeats_opening(tokens, index, current):
+    return (
+        len(current) >= 2
+        and index + 1 < len(tokens)
+        and all(tokens[index : index + 2])
+        and tokens[index : index + 2]
+        == [re.findall(r"\w+", str(item["text"]).casefold()) for item in current[:2]]
+    )
+
+
+def _new_word_chunk(word, previous):
+    return (
+        float(word["start"]) - float(previous["end"]) >= 0.25
+        or float(word["start"]) < float(previous["start"])
+        or str(previous["text"]).rstrip().endswith((".", "?", "!"))
+    )
+
+
 def _word_chunks(words: list[dict]) -> list[list[dict]]:
     chunks, current = [], []
-    for word in words:
-        if current and (
-            float(word["start"]) - float(current[-1]["end"]) >= 0.25
-            or float(word["start"]) < float(current[-1]["start"])
-            or str(current[-1]["text"]).rstrip().endswith((".", "?", "!"))
-        ):
+    tokens = [re.findall(r"\w+", str(word["text"]).casefold()) for word in words]
+    for index, word in enumerate(words):
+        repeated_opening = _repeats_opening(tokens, index, current)
+        if current and (_new_word_chunk(word, current[-1]) or repeated_opening):
             chunks.append(current)
             current = []
         current.append(word)
     if current:
         chunks.append(current)
     return chunks
+
+
+def _vad_gaps(analysis):
+    gaps, previous_end = [], None
+    for speech in sorted(analysis.get("vad", []), key=lambda item: item["start"]):
+        start, end = float(speech["start"]), float(speech["end"])
+        if previous_end is not None and start - previous_end >= 0.5:
+            gaps.append((previous_end, start))
+        previous_end = max(previous_end, end) if previous_end is not None else end
+    return gaps
+
+
+def _word_timing_warnings(word, gaps):
+    start, end = float(word["start"]), float(word["end"])
+    return [
+        {
+            "reason": "word-spans-vad-gap",
+            "sourceWordIndex": word["sourceWordIndex"],
+            "gapStart": first,
+            "gapEnd": last,
+        }
+        for first, last in gaps
+        if start < first < last < end
+    ]
+
+
+def _timing_review_groups(words, analysis, segment, covered):
+    gaps = _vad_gaps(analysis)
+    groups = []
+    for index, word in enumerate(words):
+        start, end = float(word["start"]), float(word["end"])
+        if word["sourceWordIndex"] in covered or end - start < 1.5:
+            continue
+        warnings = _word_timing_warnings(word, gaps)
+        if warnings:
+            # A swallowed restart is a timing suspicion, not recovered speech or bounds.
+            take = _search_take(words[max(0, index - 3) : index + 4], segment)
+            take["timingWarnings"] = warnings
+            take["groupId"] = "retake-timing-" + take["takeId"]
+            groups.extend(group_retakes([take]))
+    return groups
 
 
 def _search_take(chunk: list[dict], segment: dict) -> dict:
@@ -80,8 +137,18 @@ def discover_retake_groups(analysis: dict, segment: dict) -> list[dict]:
         for index, word in enumerate(analysis.get("words", []))
     ]
     takes = [_search_take(chunk, segment) for chunk in _word_chunks(words)]
-    groups = []
-    current = []
+    result = group_retakes(_grouped_utterances(_related_take_groups(takes)))
+    covered = {
+        word["sourceWordIndex"]
+        for group in result
+        for take in group["attempts"]
+        for word in take["words"]
+    }
+    return result + _timing_review_groups(words, analysis, segment, covered)
+
+
+def _related_take_groups(takes):
+    groups, current = [], []
     for take in takes:
         if current and not _related(current[-1], take):
             if len(current) > 1:
@@ -90,7 +157,7 @@ def discover_retake_groups(analysis: dict, segment: dict) -> list[dict]:
         current.append(take)
     if len(current) > 1:
         groups.append(current)
-    return group_retakes(_grouped_utterances(groups))
+    return groups
 
 
 def _grouped_utterances(groups):

@@ -250,11 +250,21 @@ def _canonical_cue(snapshots, component, layer, contract):
 
 
 def _canonical_canvas(snapshots, contract):
-    canvas = snapshots["cmap"].get("importOutput") or {}
+    snapshot = snapshots["cmap"]
+    canvas = snapshot.get("importOutput") or {}
+    if "renderOutput" in snapshot:
+        _require(
+            "segments" in snapshot
+            and not {"originRef", "sourceAssemblyPolicy", "importOutput"}.intersection(
+                snapshot
+            ),
+            "Raw render canvas cannot replace imported canvas authority",
+        )
+        canvas = snapshot["renderOutput"]
     _require(
         all(_integer(canvas.get(key), positive=True) for key in ("width", "height"))
         and canvas.get("frameRate") == contract["frameRate"],
-        "Canonical imported canvas and exact render clock are required",
+        "Canonical canvas and exact render clock are required",
     )
     canonical_canvas = {key: canvas[key] for key in ("width", "height")}
     _require(

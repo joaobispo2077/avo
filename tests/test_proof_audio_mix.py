@@ -81,6 +81,101 @@ def resolve(n, p):
     return Path(p["source"]), 0
 
 
+def noise_graph(path, *, kind="source", mapping=None, strength=50):
+    g = graph([node("voice", kind, 0, 48000, mapping or [0, 0])], {"voice": path})
+    g["operations"][0]["parameters"].update(
+        sourceId="microphone",
+        source={"locator": str(path), "sha256": "a" * 64, "streamIndex": 0},
+        dialogueNoiseReductionPolicy={
+            "mode": "afftdn",
+            "role": "presenter-dialogue",
+            "strengthPercent": strength,
+            "streamIndex": 0,
+            "channelIndex": 0,
+            "approvedByUser": True,
+        },
+    )
+    return g
+
+
+@pytest.mark.parametrize("kind", ["music", "sfx", "ambience"])
+def test_noise_reduction_rejects_non_dialogue_nodes(tmp_path, kind):
+    g = noise_graph(tmp_path / "source.wav", kind=kind)
+    with pytest.raises(ValueError, match="identified dialogue"):
+        validate_proof_audio_mix(
+            g, source_resolver=lambda n, p: (tmp_path / "source.wav", 0)
+        )
+
+
+def test_noise_reduction_rejects_stereo_routing(tmp_path):
+    g = noise_graph(tmp_path / "source.wav", mapping=[0, 1])
+    with pytest.raises(ValueError):
+        validate_proof_audio_mix(
+            g, source_resolver=lambda n, p: (tmp_path / "source.wav", 0)
+        )
+
+
+def test_noise_reduction_keeps_selected_channel_and_final_transient(tmp_path):
+    values = np.zeros((48000, 2))
+    values[:, 0] = 12000
+    values[-1000:, 1] = 16000 * np.sin(np.arange(1000) * 0.15)
+    source = pcm(tmp_path / "mic.wav", values)
+    g = noise_graph(source, mapping=[1, 1])
+    g["operations"][0]["parameters"]["dialogueNoiseReductionPolicy"]["channelIndex"] = 1
+    render_proof_audio_mix(
+        g,
+        tmp_path / "selected.wav",
+        source_resolver=lambda n, p: (source, 0),
+    )
+    result = read(tmp_path / "selected.wav")
+    assert result.shape == (48000, 2)
+    np.testing.assert_array_equal(result[:40000], 0)
+    np.testing.assert_array_equal(result[:, 0], result[:, 1])
+    assert np.max(np.abs(result[-1000:])) > 0.1
+
+
+@pytest.mark.parametrize("strength", [50, 70])
+def test_noise_window_matches_full_processing_and_preserves_other_audio(
+    tmp_path, strength
+):
+    rng = np.random.default_rng(42)
+    values = rng.normal(0, 30, (48000, 2))
+    values[12000:13000, 0] += 8000 * np.sin(np.arange(1000) * 0.1)
+    source = pcm(tmp_path / "mic.wav", values)
+    g = noise_graph(source, strength=strength)
+    resolver = lambda n, p: (Path(p["source"]["locator"]), 0)
+    render_proof_audio_mix(g, tmp_path / "full.wav", source_resolver=resolver)
+    full = read(tmp_path / "full.wav")
+    render_proof_audio_mix(
+        g, tmp_path / "window.wav", source_resolver=resolver, window=(12000, 24000)
+    )
+    np.testing.assert_array_equal(read(tmp_path / "window.wav"), full[12000:24000])
+    assert len(full) == 48000
+    assert np.argmax(np.abs(full[:, 0])) in range(12000, 13000)
+    assert (
+        np.sqrt(np.mean(full[24000:, 0] ** 2))
+        < np.sqrt(np.mean(values[24000:, 0] ** 2)) / 32768
+    )
+    game = pcm(tmp_path / "game.wav", np.full((48000, 2), 100))
+    g["nodes"].append(node("game", "music", 0, 48000))
+    g["operations"].insert(
+        1,
+        {
+            "operationId": "trim-game",
+            "kind": "trim",
+            "range": region(0, 48000),
+            "parameters": {
+                "nodeId": "game",
+                "source": {"locator": str(game), "sha256": "b" * 64, "streamIndex": 0},
+            },
+        },
+    )
+    render_proof_audio_mix(g, tmp_path / "mixed.wav", source_resolver=resolver)
+    np.testing.assert_allclose(
+        read(tmp_path / "mixed.wav") - full, 100 / 32768, atol=1e-7
+    )
+
+
 def test_native_endpoint_resampling_trims_only_verified_surplus(tmp_path):
     from avo.adapters.media.proof_audio_mix import _stage_source
 

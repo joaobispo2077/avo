@@ -140,6 +140,25 @@ class TimelineRenderAdapter:
                 readiness["cameraEnvironmentHash"] = self.camera_environment
         return readiness
 
+    def proof_checkpoint_runtime(self):
+        """Observe executable bytes only when checking durable proof progress."""
+        from .camera_provenance import _runtime_binary
+        from .proof_executor import execute_ffmpeg_proof
+
+        if self.proof_executor is not execute_ffmpeg_proof:
+            return None
+        result = {}
+        for name in ("ffmpeg", "ffprobe"):
+            executable = shutil.which(name)
+            if executable is None:
+                return None
+            path = Path(executable).resolve()
+            try:
+                result[name] = {"path": str(path), **_runtime_binary(path)}
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return None
+        return result
+
     def _generated_readiness(self, proof_plan):
         readiness = {}
         for operation in proof_plan.get("videoGraph", {}).get("operations", []):

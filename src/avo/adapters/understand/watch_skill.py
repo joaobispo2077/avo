@@ -18,7 +18,7 @@ import urllib.request
 import zlib
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -33,6 +33,8 @@ from avo.adapters.understand.watch_policy import (
 from avo.timeline.contracts import content_hash, file_fingerprint
 from avo.timeline.cutting_contracts import source_interval
 from avo.timeline.ports import ToolError
+from avo.timeline.proof_checkpoints import ProofCheckpoint
+from avo.timeline.store import write_immutable_json
 from avo.timeline.vision_review import (
     VisionReviewError,
     build_capability_snapshot,
@@ -184,6 +186,8 @@ class _ReviewRequest:
     terms: list[str]
     names: list[str]
     contract_context: dict[str, Any]
+    checkpoint_root: Path | None = None
+    require_current_request: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +295,10 @@ def _review_request(candidate: Path, request: dict[str, Any]) -> _ReviewRequest:
         terms=terms,
         names=names,
         contract_context=dict(request.get("contract_context") or {}),
+        checkpoint_root=Path(request["checkpoint_root"])
+        if request.get("checkpoint_root")
+        else None,
+        require_current_request=request.get("require_current_request"),
     )
 
 
@@ -892,6 +900,8 @@ def _live_probe(
     return {
         "success": bool(response.get("choices")),
         "servedModel": served,
+        "backendFingerprint": response.get("system_fingerprint"),
+        "reportedTokens": _native_reported_tokens(response),
         "supportsVision": bool(response.get("choices")),
         "effectiveContextTokens": int(effective["contextLimit"]),
         "maxOutputTokens": int(effective["maxOutputTokens"]),
@@ -1280,7 +1290,9 @@ def _native_findings(
     return findings
 
 
-def _native_pass_instruction(pass_id: str, *, source_context: bool = False) -> str:
+def _native_pass_instruction(
+    pass_id: str, *, source_context: bool = False, local_scope: bool = False
+) -> str:
     observations = (
         "Return the explicitly requested source-context observations as informational "
         "findings, including on pass. Use severity info and requiresHuman false for "
@@ -1289,8 +1301,15 @@ def _native_pass_instruction(pass_id: str, *, source_context: bool = False) -> s
         else "Return findings only for material problems or genuine uncertainty; "
         "when status is pass, findings must be an empty list. "
     )
+    locality = (
+        "Assess only the displayed samples within this pass's windows. "
+        "Do not make a whole-program conclusion from this pass. "
+        if local_scope
+        else ""
+    )
     return (
         f"\nThis pass is {pass_id}. "
+        + locality
         + observations
         + "For fail or needs-human-judgment, return at most 3 concise findings. "
         "Use fail only for a confirmed problem. If any finding requires human "
@@ -1378,23 +1397,426 @@ def _finding_status(requires_human: bool, severity: str) -> str:
     }[requires_human]
 
 
+def _watch_dispatch_blocked(reason: str, recovery=None) -> ToolError:
+    error = ToolError(
+        "WATCH_DISPATCH_BLOCKED",
+        reason,
+        False,
+        "reconcile the exact recorded request before authorizing another paid call",
+    )
+    error.checkpoint_recovery = deepcopy(recovery or {})
+    return error
+
+
+def _native_reported_tokens(response):
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    return {
+        key: usage[key]
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if type(usage.get(key)) is int and usage[key] >= 0
+    }
+
+
+def _record_new_usage(recovery, tokens):
+    recovery["newRequests"] += 1
+    if not tokens:
+        recovery["unknownTokenRequests"] += 1
+    reported = recovery["newReportedTokens"]
+    for key, amount in tokens.items():
+        reported[key] = reported.get(key, 0) + amount
+
+
+def _observe_watch_request(send, recovery, get_tokens):
+    try:
+        response = send()
+    except Exception:
+        _record_new_usage(recovery, {})
+        raise
+    _record_new_usage(recovery, get_tokens(response))
+    return response
+
+
+def _require_current_watch_request(callback):
+    if callback is not None:
+        callback()
+
+
+def _charge_vision_unit(
+    checkpoint,
+    prepare_send,
+    interpret,
+    *,
+    attempts,
+    recovery,
+    is_current=None,
+    require_current_request=None,
+):
+    """Replay a settled response or durably reserve its one owned model dispatch."""
+    with checkpoint.claim():
+        _require_current_watch_request(require_current_request)
+        saved = checkpoint.load()
+        if saved is not None:
+            if is_current is not None and not is_current(saved):
+                raise _watch_dispatch_blocked(
+                    "saved Watch evidence is no longer exact", recovery
+                )
+            return saved, True
+        dispatched = checkpoint.dispatch_attempts
+        if checkpoint.dispatch_pending or dispatched is None or dispatched >= attempts:
+            raise _watch_dispatch_blocked(
+                "Watch checkpoint has an uncertain, missing, or exhausted dispatch",
+                recovery,
+            )
+        send = prepare_send()
+        _require_current_watch_request(require_current_request)
+        if not checkpoint.begin_dispatch(max_attempts=attempts):
+            raise _watch_dispatch_blocked(
+                "Watch checkpoint ownership changed", recovery
+            )
+        try:
+            response = send()
+        except Exception as error:
+            raise _watch_dispatch_blocked(
+                f"Watch dispatch outcome is unknown ({type(error).__name__})", recovery
+            ) from error
+        try:
+            result = interpret(response)
+        except (ValueError, ToolError) as error:
+            # The endpoint returned a response. Only this settled attempt may retry.
+            checkpoint.finish_dispatch()
+            error.checkpoint_recovery = deepcopy(recovery)
+            raise
+        checkpoint.save(result)
+        checkpoint.finish_dispatch()
+        return result, False
+
+
+def _native_capability(review, model_pin, checkpoint, recovery):
+    effective = review.effective
+    receipt = {}
+
+    def capture_probe(url, served):
+        observed = _observe_watch_request(
+            lambda: _live_probe(
+                url, served, effective, cost_candidate=review.candidate
+            ),
+            recovery,
+            lambda result: result.get("reportedTokens") or {},
+        )
+        receipt.update(
+            backendFingerprint=observed.get("backendFingerprint"),
+            reportedTokens=observed.get("reportedTokens") or {},
+        )
+        return observed
+
+    def probe():
+        snapshot = probe_vision_capabilities(
+            model_pin=model_pin,
+            probe=capture_probe,
+            resource_policy={
+                "operatorManagedLifecycle": bool(effective["operatorManagedLifecycle"]),
+                "concurrency": int(effective["concurrency"]),
+                "vramCeilingBytes": int(effective["vramCeilingBytes"]),
+                "allowedCoResidency": ["cpu-transcription"],
+            },
+            conservative_context_limit=int(effective["contextLimit"]),
+        )
+        return {"snapshot": snapshot, **receipt}
+
+    return _charge_vision_unit(
+        checkpoint,
+        lambda: probe,
+        lambda result: result,
+        attempts=1,
+        recovery=recovery,
+        require_current_request=review.require_current_request,
+    )
+
+
+def _saved_response_current(checkpoint, result):
+    refs = result.get("rawArtifactRefs") or []
+    if len(refs) != 1 or refs[0].get("kind") != "endpoint-response":
+        return False
+    ref = refs[0]
+    path = Path(ref.get("path", ""))
+    if path.parent != checkpoint.directory or path.is_symlink():
+        return False
+    try:
+        stat = path.stat()
+        return (
+            stat.st_nlink == 1
+            and stat.st_size == ref.get("sizeBytes")
+            and _raw_artifact_ref(path, kind="endpoint-response") == ref
+        )
+    except OSError:
+        return False
+
+
+def _native_pass_response(
+    response,
+    raw_path,
+    candidate_sha256,
+    model,
+    capability,
+    review_pass,
+    requested,
+    decoded,
+    refs,
+):
+    snapshot = capability["snapshot"]
+    response_model = str(response.get("model") or "")
+    if response_model != model:
+        raise _watch_dispatch_blocked("Watch returned a different model")
+    observed_backend = capability.get("backendFingerprint")
+    if observed_backend and observed_backend != response.get("system_fingerprint"):
+        raise _watch_dispatch_blocked("Watch endpoint serving fingerprint changed")
+    analysis = _extract_json_object(_choice_text(response))
+    status = str(analysis.get("status") or "")
+    if status not in _VALID_WATCH_STATUS:
+        raise VisionReviewError("vision response has an invalid status")
+    return {
+        "candidateSha256": candidate_sha256,
+        "status": status,
+        "model": response_model,
+        "capabilityIdentityHash": snapshot["identityHash"],
+        "lifecycleActions": [],
+        "requestedFrames": requested,
+        "decodedFrames": decoded,
+        "failedFrames": [],
+        "observedFrames": decoded,
+        "findings": _native_findings(
+            analysis.get("findings"), review_pass=review_pass, frame_refs=refs
+        ),
+        "rawArtifactRefs": [_raw_artifact_ref(raw_path, kind="endpoint-response")],
+    }
+
+
+def _native_pass_payload(review, review_pass, model, refs):
+    content = [
+        {
+            "type": "text",
+            "text": review.prompt
+            + _native_pass_instruction(
+                str(review_pass["passId"]),
+                source_context=review.context.get("sourceContextObservation") is True,
+                local_scope=review_pass.get("scopeClassification") == "sampled-local",
+            ),
+        }
+    ]
+    for ref in refs:
+        data = Path(ref["path"]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != ref["sha256"]:
+            raise VisionReviewError(
+                f"prefetched {ref['artifactId']} changed before review"
+            )
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,"
+                    + base64.b64encode(data).decode("ascii"),
+                    "detail": "low",
+                },
+            }
+        )
+    return {
+        "model": model,
+        "reasoning_effort": "none",
+        "temperature": 0,
+        "max_tokens": int(review.effective["maxOutputTokens"]),
+        "messages": [{"role": "user", "content": content}],
+    }
+
+
+def _require_current_watch_candidate(candidate, expected):
+    if file_fingerprint(candidate) != expected:
+        raise VisionReviewError("candidate bytes changed during native vision review")
+
+
+def _write_native_report(directory, kind, payload):
+    path = directory / f"{kind}-{content_hash(payload)[:16]}.json"
+    write_immutable_json(path, payload)
+    return path
+
+
+def _native_aggregate_status(pass_results):
+    statuses = {item["status"] for item in pass_results}
+    return (
+        "blocked"
+        if "blocked" in statuses
+        else "fail"
+        if "fail" in statuses
+        else "needs-human-judgment"
+        if "needs-human-judgment" in statuses
+        else "pass"
+    )
+
+
+def _native_observed_windows(windows, coverage_plan, execution):
+    observed = set(execution["observedSamples"])
+    observed_windows = []
+    for window in windows:
+        pass_frames = {
+            frame
+            for item in coverage_plan["passes"]
+            if window["windowId"] in item.get("requiredWindowIds", [])
+            for frame in item["sampleFrames"]
+        }
+        if pass_frames and pass_frames.issubset(observed):
+            observed_windows.append(window["source"])
+    return observed_windows
+
+
+def _native_coverage_manifest(contract_hash, coverage_plan, windows, execution):
+    required_ids = [item["passId"] for item in coverage_plan["passes"]]
+    aggregate_status = _native_aggregate_status(execution["passResults"])
+    observed_windows = _native_observed_windows(windows, coverage_plan, execution)
+    holes = list(coverage_plan["coverageHoles"])
+    if len(observed_windows) != len(windows):
+        holes.append({"reason": "required-window-not-observed", "mandatory": True})
+        aggregate_status = "blocked"
+    return {
+        "reviewContractHash": contract_hash,
+        "planHash": hashlib.sha256(
+            json.dumps(coverage_plan, sort_keys=True).encode()
+        ).hexdigest(),
+        "requiredPassIds": required_ids,
+        "requestedFrames": execution["requestedSamples"],
+        "decodedFrames": execution["decodedSamples"],
+        "failedFrames": execution["failedSamples"],
+        "observedFrames": execution["observedSamples"],
+        "observedWindows": observed_windows,
+        "coverageHoles": holes,
+        "aggregateStatus": aggregate_status,
+    }
+
+
+def _native_shared_root(review):
+    root = review.checkpoint_root
+    context = review.contract_context
+    if root is None or not root.is_absolute() or not _native_run_scope(context):
+        return None
+    if review.transcript_ref and (
+        not Path(review.transcript_ref).is_file()
+        or not _sha256_string(context.get("transcriptContentSha256"))
+    ):
+        return None
+    return root
+
+
+def _native_run_scope(context):
+    run_id = _dict_at(context, "requestScope").get("runId")
+    plan = _dict_at(context, "localDependencies").get("proof-plan")
+    return bool(
+        isinstance(run_id, str)
+        and run_id.strip()
+        and _sha256_string(context.get("candidateSha256"))
+        and _sha256_string(plan)
+    )
+
+
+def _sha256_string(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def _normalize_native_transcript_prompt(review, shared_root):
+    if not shared_root or not review.transcript_ref:
+        return review
+    return replace(
+        review,
+        prompt=build_watch_prompt(
+            checkpoint=review.checkpoint,
+            scope=review.scope,
+            windows=review.windows,
+            context=review.context,
+            transcript_ref="candidate-transcript.json",
+            terms=review.terms,
+            names=review.names,
+        ),
+    )
+
+
+def _native_local_basis(review, contract_seed):
+    return {
+        **{
+            key: value
+            for key, value in contract_seed.items()
+            if key
+            not in {"candidate", "candidateIdentity", "dependencies", "transcript"}
+        },
+        "dependencies": review.contract_context["localDependencies"],
+        "transcriptContentSha256": review.contract_context.get(
+            "transcriptContentSha256"
+        ),
+        "localInstruction": _native_pass_instruction(
+            "<pass-id>",
+            source_context=review.context.get("sourceContextObservation") is True,
+            local_scope=True,
+        ),
+    }
+
+
+def _native_local_pass(review_pass, local_basis):
+    return bool(local_basis and review_pass.get("kind") == "dense-window")
+
+
+def _native_attested_basis(local_basis, capability):
+    fingerprint = capability.get("backendFingerprint")
+    if local_basis and isinstance(fingerprint, str) and fingerprint.strip():
+        stable = {
+            key: value
+            for key, value in capability["snapshot"].items()
+            if key not in {"probe", "snapshotId", "identityHash"}
+        }
+        return {
+            **local_basis,
+            "attestedCapability": {"backend": fingerprint, "validated": stable},
+        }
+    return None
+
+
+def _native_rebound_pass(
+    result,
+    contract_dir,
+    candidate_sha256,
+    plan_pass,
+    response_from_bytes,
+    checkpoint_key,
+    refs,
+):
+    predecessor = result["rawArtifactRefs"][0]
+    path = Path(predecessor["path"])
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != predecessor["sha256"]:
+        raise _watch_dispatch_blocked(
+            "saved Watch response changed before scoped replay"
+        )
+    rebound = response_from_bytes(json.loads(data), path)
+    evidence_path = _write_native_report(
+        contract_dir,
+        "scoped-reuse",
+        {
+            "candidateSha256": candidate_sha256,
+            "predecessorCandidateSha256": result["candidateSha256"],
+            "capabilityIdentityHash": rebound["capabilityIdentityHash"],
+            "predecessorCapabilityIdentityHash": result["capabilityIdentityHash"],
+            "passId": plan_pass["passId"],
+            "scopedCheckpointSha256": checkpoint_key,
+            "inputFrameRefs": refs,
+            "responseRef": predecessor,
+        },
+    )
+    rebound["rawArtifactRefs"].append(
+        _raw_artifact_ref(evidence_path, kind="watch-local-reuse")
+    )
+    return rebound
+
+
 def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[str, Any]:
     base_url, model = _native_endpoint(model_pin)
     effective = review.effective
-    resource_policy = {
-        "operatorManagedLifecycle": bool(effective["operatorManagedLifecycle"]),
-        "concurrency": int(effective["concurrency"]),
-        "vramCeilingBytes": int(effective["vramCeilingBytes"]),
-        "allowedCoResidency": ["cpu-transcription"],
-    }
-    snapshot = probe_vision_capabilities(
-        model_pin=model_pin,
-        probe=lambda url, served: _live_probe(
-            url, served, effective, cost_candidate=review.candidate
-        ),
-        resource_policy=resource_policy,
-        conservative_context_limit=int(effective["contextLimit"]),
-    )
     fps, duration_frames, duration_seconds = _video_geometry(review.candidate)
     windows = _frame_windows(review.windows, fps=fps, duration_frames=duration_frames)
     coverage_plan = compile_review_coverage(
@@ -1412,13 +1834,31 @@ def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[st
     )
     if coverage_plan["coverageHoles"]:
         raise VisionReviewError("mandatory vision coverage could not be planned")
+    initial_candidate = file_fingerprint(review.candidate)
+    expected_candidate = review.contract_context.get("candidateSha256")
+    if (
+        expected_candidate is not None
+        and initial_candidate["sha256"] != expected_candidate
+    ):
+        raise ToolError(
+            "WATCH_CANDIDATE_CHANGED",
+            "current candidate bytes differ from the reviewed candidate identity",
+            False,
+            "run exact candidate validation again before reviewing the replacement",
+        )
+    shared_root = _native_shared_root(review)
+    review = _normalize_native_transcript_prompt(review, shared_root)
     contract_seed = {
-        "candidate": file_fingerprint(review.candidate)["sha256"],
+        "candidate": initial_candidate["sha256"],
+        "clock": [fps.numerator, fps.denominator, duration_frames, duration_seconds],
+        "renderProfile": review.contract_context.get("renderProfile"),
+        "endpointIdentity": content_hash({"url": base_url, "pin": model_pin}),
+        "effectivePolicy": content_hash(effective),
+        "requestScope": review.contract_context.get("requestScope"),
         "candidateIdentity": review.contract_context.get("candidateIdentityHash"),
         "dependencies": review.contract_context.get("dependencies") or {},
         "policy": review.policy_payload.get("policyHash"),
         "coverage": coverage_plan,
-        "capability": snapshot["identityHash"],
         "prompt": hashlib.sha256(review.prompt.encode("utf-8")).hexdigest(),
         "nativePassInstruction": hashlib.sha256(
             _native_pass_instruction(
@@ -1435,13 +1875,29 @@ def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[st
         "names": review.names,
         "tool": "avo-native-vision/1.0.0",
     }
-    contract_hash = hashlib.sha256(
-        json.dumps(contract_seed, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    checkpoint_root = review.artifact_dir / "checkpoints"
+    local_basis = _native_local_basis(review, contract_seed) if shared_root else None
+    probe_checkpoint = ProofCheckpoint(
+        checkpoint_root,
+        {"kind": "watch-capability", "contract": contract_seed},
+    )
+    recovery = {
+        "replayedPasses": 0,
+        "scopedReplays": 0,
+        "newPasses": 0,
+        "newRequests": 0,
+        "newReportedTokens": {},
+        "unknownTokenRequests": 0,
+    }
+    capability, recovery["replayedProbe"] = _native_capability(
+        review, model_pin, probe_checkpoint, recovery
+    )
+    snapshot = capability["snapshot"]
+    local_basis = _native_attested_basis(local_basis, capability)
+    contract_seed["capability"] = snapshot["identityHash"]
+    contract_hash = content_hash(contract_seed)
     contract_dir = review.artifact_dir / contract_hash
     frames_dir = contract_dir / "frames"
-    raw_dir = contract_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
     prefetched_frames = _prefetch_exact_frames(
         review.candidate,
         _review_sample_frames(coverage_plan),
@@ -1468,81 +1924,97 @@ def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[st
                 "observedFrames": [],
                 "findings": [],
             }
-        content: list[dict[str, Any]] = [
+        refs = [
             {
-                "type": "text",
-                "text": review.prompt
-                + _native_pass_instruction(
-                    str(review_pass["passId"]),
-                    source_context=review.context.get("sourceContextObservation")
-                    is True,
-                ),
+                "kind": "decoded-frame",
+                "artifactId": f"frame-{frame}",
+                "sha256": prefetched_frames[frame],
+                "path": str(path),
             }
+            for frame, path in zip(decoded, paths, strict=True)
         ]
-        refs: list[dict[str, Any]] = []
-        for frame, path in zip(decoded, paths, strict=True):
-            data = path.read_bytes()
-            digest = hashlib.sha256(data).hexdigest()
-            if digest != prefetched_frames.get(frame):
-                raise VisionReviewError(
-                    f"prefetched frame {frame} changed before review"
-                )
-            refs.append(
-                {
-                    "kind": "decoded-frame",
-                    "artifactId": f"frame-{frame}",
-                    "sha256": digest,
-                    "path": str(path),
-                }
-            )
-            content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": "data:image/png;base64,"
-                        + base64.b64encode(data).decode("ascii"),
-                        "detail": "low",
-                    },
-                }
-            )
-        payload = {
-            "model": model,
-            "reasoning_effort": "none",
-            "temperature": 0,
-            "max_tokens": int(effective["maxOutputTokens"]),
-            "messages": [{"role": "user", "content": content}],
-        }
-        response = _post_json(
-            f"{base_url}/chat/completions",
-            payload,
-            timeout=int(effective["timeoutSeconds"]),
+        local = _native_local_pass(review_pass, local_basis)
+        if local:
+            review_pass = {**review_pass, "scopeClassification": "sampled-local"}
+        checkpoint = ProofCheckpoint(
+            shared_root if local else checkpoint_root,
+            {
+                "kind": "watch-pass",
+                "contractHash": content_hash(local_basis) if local else contract_hash,
+                "pass": review_pass,
+                "images": [item["sha256"] for item in refs],
+            },
         )
-        raw_path = raw_dir / f"{review_pass['passId']}.json"
-        from avo.cost_services import try_record_response
 
-        try_record_response(review.candidate, response, base_url)
-        raw_path.write_text(
-            json.dumps(response, indent=2, ensure_ascii=False), encoding="utf-8"
+        def prepare_send():
+            payload = _native_pass_payload(review, review_pass, model, refs)
+
+            def send():
+                response = _observe_watch_request(
+                    lambda: _post_json(
+                        f"{base_url}/chat/completions",
+                        payload,
+                        timeout=int(effective["timeoutSeconds"]),
+                    ),
+                    recovery,
+                    _native_reported_tokens,
+                )
+                from avo.cost_services import try_record_response
+
+                try_record_response(review.candidate, response, base_url)
+                return response
+
+            return send
+
+        def response_from_bytes(response, raw_path):
+            return _native_pass_response(
+                response,
+                raw_path,
+                initial_candidate["sha256"],
+                model,
+                capability,
+                review_pass,
+                requested,
+                decoded,
+                refs,
+            )
+
+        def interpret(response):
+            raw_path = (
+                checkpoint.directory / f"response-{checkpoint.dispatch_attempts}.json"
+            )
+            write_immutable_json(raw_path, response)
+            return response_from_bytes(response, raw_path)
+
+        result, replayed = _charge_vision_unit(
+            checkpoint,
+            prepare_send,
+            interpret,
+            attempts=int(effective["analysisAttempts"]),
+            recovery=recovery,
+            is_current=lambda saved: _saved_response_current(checkpoint, saved),
+            require_current_request=review.require_current_request,
         )
-        analysis = _extract_json_object(_choice_text(response))
-        status = str(analysis.get("status") or "")
-        if status not in _VALID_WATCH_STATUS:
-            raise VisionReviewError("vision response has an invalid status")
-        response_model = str(response.get("model") or "")
-        return {
-            "status": status,
-            "model": response_model,
-            "capabilityIdentityHash": snapshot["identityHash"],
-            "lifecycleActions": [],
-            "requestedFrames": requested,
-            "decodedFrames": decoded,
-            "failedFrames": [],
-            "observedFrames": decoded,
-            "findings": _native_findings(
-                analysis.get("findings"), review_pass=review_pass, frame_refs=refs
-            ),
-            "rawArtifactRefs": [_raw_artifact_ref(raw_path, kind="endpoint-response")],
-        }
+        recovery["replayedPasses" if replayed else "newPasses"] += 1
+        if (
+            local
+            and replayed
+            and (
+                result.get("candidateSha256") != initial_candidate["sha256"]
+                or result.get("capabilityIdentityHash") != snapshot["identityHash"]
+            )
+        ):
+            result = _native_rebound_pass(
+                result,
+                contract_dir,
+                initial_candidate["sha256"],
+                review_pass,
+                response_from_bytes,
+                checkpoint.key,
+                refs,
+            )
+            recovery["scopedReplays"] += 1
+        return result
 
     execution = execute_bounded_passes(
         candidate_index=contract_seed["candidate"],
@@ -1557,53 +2029,16 @@ def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[st
         capability_snapshot=snapshot,
         invoke=invoke,
     )
-    required_ids = [item["passId"] for item in coverage_plan["passes"]]
-    statuses = {item["status"] for item in execution["passResults"]}
-    aggregate_status = (
-        "blocked"
-        if "blocked" in statuses
-        else "fail"
-        if "fail" in statuses
-        else "needs-human-judgment"
-        if "needs-human-judgment" in statuses
-        else "pass"
+    _require_current_watch_candidate(review.candidate, initial_candidate)
+    coverage_manifest_payload = _native_coverage_manifest(
+        contract_hash, coverage_plan, windows, execution
     )
-    observed = set(execution["observedSamples"])
-    observed_windows = []
-    for window in windows:
-        pass_frames = {
-            frame
-            for item in coverage_plan["passes"]
-            if window["windowId"] in item.get("requiredWindowIds", [])
-            for frame in item["sampleFrames"]
-        }
-        if pass_frames and pass_frames.issubset(observed):
-            observed_windows.append(window["source"])
-    holes = list(coverage_plan["coverageHoles"])
-    if len(observed_windows) != len(windows):
-        holes.append({"reason": "required-window-not-observed", "mandatory": True})
-        aggregate_status = "blocked"
-    coverage_manifest_path = contract_dir / "coverage-manifest.json"
-    coverage_manifest_payload = {
-        "reviewContractHash": contract_hash,
-        "planHash": hashlib.sha256(
-            json.dumps(coverage_plan, sort_keys=True).encode()
-        ).hexdigest(),
-        "requiredPassIds": required_ids,
-        "requestedFrames": execution["requestedSamples"],
-        "decodedFrames": execution["decodedSamples"],
-        "failedFrames": execution["failedSamples"],
-        "observedFrames": execution["observedSamples"],
-        "observedWindows": observed_windows,
-        "coverageHoles": holes,
-        "aggregateStatus": aggregate_status,
-    }
-    coverage_manifest_path.write_text(
-        json.dumps(
-            coverage_manifest_payload, indent=2, ensure_ascii=False, sort_keys=True
-        )
-        + "\n",
-        encoding="utf-8",
+    required_ids = coverage_manifest_payload["requiredPassIds"]
+    aggregate_status = coverage_manifest_payload["aggregateStatus"]
+    observed_windows = coverage_manifest_payload["observedWindows"]
+    holes = coverage_manifest_payload["coverageHoles"]
+    coverage_manifest_path = _write_native_report(
+        contract_dir, "coverage-manifest", coverage_manifest_payload
     )
     coverage_ref = _raw_artifact_ref(
         coverage_manifest_path, kind="vision-coverage-manifest"
@@ -1654,6 +2089,7 @@ def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[st
         "rawArtifactRefs": [
             ref for item in execution["passResults"] for ref in item["rawArtifactRefs"]
         ],
+        "checkpointRecovery": recovery,
         "automationComplete": aggregate_status != "blocked" and not holes,
         "visionCoverageManifest": {
             "planHash": coverage_manifest_payload["planHash"],
@@ -1672,11 +2108,7 @@ def _native_review(review: _ReviewRequest, model_pin: dict[str, Any]) -> dict[st
         if aggregate_status == "needs-human-judgment"
         else "content",
     }
-    evidence_path = contract_dir / "watch-evidence.json"
-    evidence_path.write_text(
-        json.dumps(evidence, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    evidence_path = _write_native_report(contract_dir, "watch-evidence", evidence)
     return {
         **evidence,
         "artifacts": [
@@ -1972,12 +2404,14 @@ class WatchSkillAdapter:
             except Exception as error:
                 if isinstance(error, ToolError):
                     raise
-                raise ToolError(
+                blocked = ToolError(
                     "WATCH_NATIVE_BLOCKED",
                     f"native structured vision review blocked: {error}",
                     True,
                     "keep the pinned model loaded, verify the endpoint, and rerun the exact candidate",
-                ) from error
+                )
+                blocked.checkpoint_recovery = getattr(error, "checkpoint_recovery", {})
+                raise blocked from error
         watched, video_id = _acquire_candidate(self, review)
         analysis_run = _analyze_candidate(self, review, video_id)
         report_path, analysis_path, raw_paths = _write_raw_artifacts(

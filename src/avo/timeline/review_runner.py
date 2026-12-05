@@ -10,7 +10,9 @@ from typing import Any
 
 from .contracts import content_hash, dependency_lock_hash, file_fingerprint
 from .editing_craft_qc import attach_craft_report
+from .lifecycle import LifecycleError
 from .ports import ToolError
+from .proof_checkpoints import proof_request_scope
 from .review import (
     EVIDENCE_PROFILES,
     aggregate_watch_passes,
@@ -358,6 +360,94 @@ def _safe_fix_basis_current(workspace, candidate, identity, canonical_basis):
         return False
 
 
+def _frozen_watch_request_scope(workspace):
+    try:
+        return proof_request_scope(workspace)
+    except LifecycleError as exc:
+        raise ToolError("WATCH_REQUEST_INVALID", str(exc)) from exc
+
+
+def _tool_error_recovery(error):
+    recovery = getattr(error, "checkpoint_recovery", None)
+    return {"checkpointRecovery": recovery} if isinstance(recovery, dict) else {}
+
+
+def _require_watch_request_current(workspace, scope, phase):
+    if _frozen_watch_request_scope(workspace) != scope:
+        raise ToolError(
+            "WATCH_REQUEST_CHANGED", f"review request changed {phase} Watch"
+        )
+
+
+def _watch_local_dependencies(identity, request_scope, materialization, qc):
+    """Separate the verified canonical inputs from candidate-specific outputs."""
+    if not request_scope.get("runId") or not _is_verified_native_proof(
+        identity, materialization, qc
+    ):
+        return None
+    dependencies = identity["dependencies"]
+    candidate_outputs = {
+        "materialization",
+        "cutOutput",
+        "assembly-output",
+        "microproof-gate",
+    }
+    return {
+        key: value
+        for key, value in dependencies.items()
+        if key not in candidate_outputs
+    }
+
+
+def _is_verified_native_proof(identity, materialization, qc):
+    if not materialization or materialization.get("kind") != "proof-plan":
+        return False
+    plan = materialization.get("proofPlanHash")
+    output = materialization.get("output") or {}
+    evidence = qc.get("evidence") or []
+    return (
+        plan is not None
+        and plan == identity["dependencies"].get("proof-plan")
+        and output.get("sha256") == identity["sha256"]
+        and any(
+            (item.get("kind"), item.get("status")) == ("lineage", "pass")
+            for item in evidence
+        )
+    )
+
+
+def _watch_checkpoint_location(
+    review_dir, identity, request_scope, materialization, materialization_path, qc
+):
+    dependencies = (
+        _watch_local_dependencies(identity, request_scope, materialization, qc)
+        if materialization_path is not None
+        and (materialization or {}).get("checkpoint") == review_dir.name
+        else None
+    )
+    return {
+        "artifact_dir": review_dir / identity["sha256"][:12] / "watch",
+        "checkpoint_root": review_dir.absolute() / "watch-checkpoints"
+        if dependencies
+        else None,
+    }, dependencies
+
+
+def _watch_transcript_content(identity, transcript):
+    if transcript.get("sourceSha256") != identity["sha256"]:
+        return None
+    fields = (
+        "status",
+        "engine",
+        "engineVersion",
+        "model",
+        "language",
+        "words",
+        "findings",
+    )
+    return content_hash({key: transcript.get(key) for key in fields})
+
+
 def _normalized_watch_status(watch: dict[str, Any]) -> str:
     status = str(watch.get("status") or "pass")
     if status == "needs-human-judgment":
@@ -375,6 +465,7 @@ def _watch_extra(watch: dict[str, Any]) -> dict[str, Any]:
         "promptSha256",
         "attempts",
         "visionCoverageManifest",
+        "checkpointRecovery",
         "disposition",
     )
     extra = {key: watch[key] for key in fields if key in watch}
@@ -653,6 +744,7 @@ class ReviewRunner:
                         "status": "error",
                         "runAt": self.clock(),
                         "error": error.to_dict(),
+                        **_tool_error_recovery(error),
                     }
                 )
                 if not error.retryable or number == self.max_tool_attempts:
@@ -895,6 +987,7 @@ class ReviewRunner:
         current_revision_hashes: dict[str, str] | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         identity = candidate_identity(candidate, dependencies, render_profile)
+        request_scope = _frozen_watch_request_scope(self.workspace)
         lock_hash = dependency_lock_hash(identity["dependencies"])
         qc = self._call(
             "deterministic-qc",
@@ -942,6 +1035,15 @@ class ReviewRunner:
                 transcript["status"] = boundary_review["status"]
         policy_payload, policy_context = _watch_policy_values(self.watch_policy)
         model_pin = _understand_model_pin(self.workspace)
+        locations, local_dependencies = _watch_checkpoint_location(
+            self.review_root / checkpoint,
+            identity,
+            request_scope,
+            materialization,
+            materialization_path,
+            qc,
+        )
+        _require_watch_request_current(self.workspace, request_scope, "before")
         watch = self._call(
             "watch",
             lambda: self.watch.review(
@@ -958,16 +1060,24 @@ class ReviewRunner:
                 model_pin=model_pin or None,
                 contract_context={
                     "candidateIdentityHash": identity["identityHash"],
+                    "candidateSha256": identity["sha256"],
                     "dependencies": identity["dependencies"],
+                    "localDependencies": local_dependencies,
+                    "requestScope": request_scope,
+                    "renderProfile": render_profile,
+                    "transcriptContentSha256": _watch_transcript_content(
+                        identity, transcript
+                    ),
                 },
                 root=getattr(self.watch_policy, "working_directory", None),
-                artifact_dir=self.review_root
-                / checkpoint
-                / identity["sha256"][:12]
-                / "watch",
+                require_current_request=lambda: _require_watch_request_current(
+                    self.workspace, request_scope, "during"
+                ),
+                **locations,
             ),
             attempts,
         )
+        _require_watch_request_current(self.workspace, request_scope, "during")
         evidence = self._qc_evidence(qc, identity, lock_hash, review_windows)
         evidence.append(
             self._transcript_evidence(

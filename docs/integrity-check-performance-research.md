@@ -1,5 +1,7 @@
 # Integrity-check performance research
 
+Current follow-up: [2026-11-23 priority reassessment](hybrid-rust-migration-priorities.md) measures the expanded current preflight. Its matched Python reuse/concurrency control gained 2.46x; the 3.59x result below belongs to the older checkout and is not a current-product promise.
+
 Measured 2026-10-31. Research only: no AVO product code, dependency declaration, default runtime or quality-gate implementation was changed. Prototypes and generated inputs remain outside the repository.
 
 The strongest result for the current pre-render preflight was **821 ms to 229 ms, 3.59x faster and 72.1% less time**, using Python experiments that share schema setup within a checked batch and hash independent source files concurrently. A separate experiment replacing only source hashing with Rust reduced the same kind of preflight by **9.7%**. This supports reducing repeated work before deciding whether this responsibility needs a language migration.

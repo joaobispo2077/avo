@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -162,6 +163,20 @@ class TimelineStoreTests(unittest.TestCase):
                     write_immutable_json(path, {"value": 2})
 
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"value": 1})
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows no-overwrite rename")
+    def test_immutable_json_on_windows_does_not_require_hardlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            with mock.patch("os.link", side_effect=PermissionError(13, "link denied")):
+                write_immutable_json(path, {"value": 1})
+                write_immutable_json(path, {"value": 1})
+                with self.assertRaisesRegex(
+                    StoreError, "immutable document already exists"
+                ):
+                    write_immutable_json(path, {"value": 2})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"value": 1})
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_sparse_custom_revision_ids_do_not_break_generated_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

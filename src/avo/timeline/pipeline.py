@@ -621,6 +621,7 @@ class TimelinePipeline:
         media_inputs: dict[str, Any],
         expected_active_snapshot_hash: str | None,
         render_port: Any | None = None,
+        retry: bool = False,
     ) -> dict[str, Any]:
         """Render only behind a current gate, then atomically activate candidate."""
         from .materialize import materialize_proof_plan
@@ -632,12 +633,19 @@ class TimelinePipeline:
             if isinstance(proof_plan, dict)
             else compiler.load(proof_plan)
         )
+        attempt_id, request_scope = (
+            self._initial_cut_retry(plan, expected_active_snapshot_hash)
+            if retry
+            else (None, None)
+        )
         materialization = materialize_proof_plan(
             workspace=self.workspace,
             proof_plan=plan,
             microproof_gate=microproof_gate,
             media_inputs=media_inputs,
             render_port=render_port,
+            retry_attempt_id=attempt_id,
+            retry_request_scope=request_scope,
         )
         canonical_materialization = {
             key: value for key, value in materialization.items() if key != "path"
@@ -649,11 +657,43 @@ class TimelinePipeline:
             proof_plan=plan,
             materialization=canonical_materialization,
             expected_active_snapshot_hash=expected_active_snapshot_hash,
+            expected_request_scope=request_scope,
         )
         return {
             "materialization": materialization,
             "candidateSnapshot": snapshot,
         }
+
+    def _initial_cut_retry(self, plan, expected_active_snapshot_hash):
+        from uuid import uuid4
+
+        from .materialize import initial_cut_retry_scope
+
+        if plan.get("checkpoint") != "cut-proof":
+            raise ValueError(
+                "proof build --retry is supported only for initial cut-proof"
+            )
+        active = self.active_candidate_snapshot()
+        if active is None or active["state"] not in {
+            "rendered",
+            "reviewing",
+            "needs-human",
+        }:
+            raise ValueError(
+                "initial cut proof retry requires an active unapproved candidate"
+            )
+        if active["snapshotHash"] != expected_active_snapshot_hash:
+            raise LifecycleError("candidate snapshot compare-and-swap failed")
+        if active["iterationId"] != plan.get("iterationId") or active["proofPlan"] != {
+            "artifactId": plan.get("proofPlanId"),
+            "sha256": plan.get("proofPlanHash"),
+        }:
+            raise ValueError(
+                "initial cut proof retry requires the same exact plan and iteration"
+            )
+        return uuid4().hex, initial_cut_retry_scope(
+            self.workspace, plan, active["materialization"]
+        )
 
     def _next_snapshot_id(self) -> str:
         existing = {path.stem for path in self.candidate_snapshots_dir.glob("*/*.json")}
@@ -732,6 +772,7 @@ class TimelinePipeline:
         review: dict[str, Any] | None = None,
         regression_result: dict[str, Any] | None = None,
         approval: dict[str, Any] | None = None,
+        expected_request_scope: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Append and atomically activate one coherent candidate lifecycle state."""
         self._validate_stage(
@@ -776,6 +817,7 @@ class TimelinePipeline:
             raise ValueError("materialization candidate byte size is stale")
 
         run = self.run_store.load()
+        self._require_expected_proof_request_scope(expected_request_scope)
         active_ref = run["activeRefs"].get("activeCandidateSnapshot") or {}
         if active_ref.get("sha256") != expected_active_snapshot_hash:
             raise LifecycleError("candidate snapshot compare-and-swap failed")
@@ -835,7 +877,7 @@ class TimelinePipeline:
 
         snapshot = {
             "schemaVersion": "1.0.0",
-            "snapshotId": self._next_snapshot_id(),
+            "snapshotId": None,
             "candidate": fingerprint,
             "iterationId": iteration_id,
             "proofPlan": plan_ref,
@@ -848,18 +890,53 @@ class TimelinePipeline:
             "supersedesSnapshotId": active["snapshotId"] if active else None,
             "createdAt": now_iso(),
         }
-        snapshot["snapshotHash"] = document_hash_excluding(snapshot, "snapshotHash")
-        validate_document(snapshot, "avo.candidate-snapshot.schema.json")
-        write_immutable_json(self.candidate_snapshot_path(snapshot), snapshot)
-        self.run_store.activate_candidate_snapshot(
-            {
-                "snapshotId": snapshot["snapshotId"],
-                "sha256": snapshot["snapshotHash"],
-            },
+        return self._persist_candidate_snapshot(
+            snapshot,
             expected_active_snapshot_hash=expected_active_snapshot_hash,
             expected_updated_at=run["updatedAt"],
+            expected_request_scope=expected_request_scope,
         )
-        return snapshot
+
+    def _persist_candidate_snapshot(
+        self,
+        snapshot,
+        *,
+        expected_active_snapshot_hash,
+        expected_updated_at,
+        expected_request_scope,
+    ):
+        from contextlib import nullcontext
+
+        from .store import timeline_writer
+
+        lock = (
+            timeline_writer(self.run_store.path.parent)
+            if expected_request_scope is not None
+            else nullcontext()
+        )
+        with lock:
+            snapshot["snapshotId"] = self._next_snapshot_id()
+            self._require_expected_proof_request_scope(expected_request_scope)
+            snapshot["snapshotHash"] = document_hash_excluding(snapshot, "snapshotHash")
+            validate_document(snapshot, "avo.candidate-snapshot.schema.json")
+            write_immutable_json(self.candidate_snapshot_path(snapshot), snapshot)
+            self.run_store.activate_candidate_snapshot(
+                {
+                    "snapshotId": snapshot["snapshotId"],
+                    "sha256": snapshot["snapshotHash"],
+                },
+                expected_active_snapshot_hash=expected_active_snapshot_hash,
+                expected_updated_at=expected_updated_at,
+            )
+            return snapshot
+
+    def _require_expected_proof_request_scope(self, expected):
+        from .proof_checkpoints import proof_request_scope
+
+        if expected is not None and proof_request_scope(self.workspace) != expected:
+            raise LifecycleError(
+                "initial cut proof retry request scope changed during render"
+            )
 
     @staticmethod
     def _candidate_bound_ref(
