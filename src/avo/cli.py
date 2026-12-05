@@ -137,6 +137,10 @@ def build_parser() -> argparse.ArgumentParser:
     inventory = sync_sub.add_parser("inventory")
     _project_arg(inventory)
     inventory.add_argument("--source", type=Path, action="append", required=True)
+    source_check = sync_sub.add_parser("source-check")
+    _project_arg(source_check)
+    source_check.add_argument("--source-id", action="append", default=[])
+    source_check.add_argument("--integrity", choices=("fast", "strict"), default="fast")
     calibrate = sync_sub.add_parser("calibrate")
     _project_arg(calibrate)
     calibrate.add_argument(
@@ -381,6 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     proof_status.add_argument("--proof-plan")
     proof_status.add_argument("--microproof-gate")
     proof_status.add_argument("--media-input", action="append", default=[])
+    proof_status.add_argument("--integrity", choices=("fast", "strict"), default="fast")
 
     still = sub.add_parser("still")
     still_sub = still.add_subparsers(dest="still_command", required=True)
@@ -718,6 +723,24 @@ def _parse_tuple(value: str, size: int) -> tuple[int, ...]:
     if len(result) != size:
         raise ValueError(f"expected {size} colon-separated integers: {value}")
     return result
+
+
+def _sync_dispatch(args):
+    if args.sync_command != "source-check":
+        return _sync(args)
+    from avo.timeline.source_verification import source_verification
+
+    workspace = TimelineWorkspace.from_project(
+        args.project, video_id=args.video_id or None
+    )
+    _emit(
+        {
+            "sourceVerification": source_verification(
+                workspace, mode=args.integrity, source_ids=args.source_id
+            )
+        }
+    )
+    return 0
 
 
 def _sync(args: argparse.Namespace) -> int:
@@ -2335,6 +2358,48 @@ def _proof_request_from_cmap(request, args, workspace):
     )
 
 
+def _proof_status(args, workspace):
+    from avo.timeline.materialize import (
+        canonical_proof_media_inputs,
+        proof_build_status,
+    )
+    from avo.timeline.proof_plan import ProofPlanCompiler
+    from avo.timeline.source_verification import source_verification
+
+    if not args.proof_plan:
+        return {"status": "no-proof-plan-selected", "timeline": workspace.status()}
+    plan = ProofPlanCompiler(workspace).load(args.proof_plan)
+    overrides = _proof_media_inputs(args.media_input)
+    if args.integrity == "fast":
+        return {
+            "status": "observation-only",
+            "proofPlanHash": plan["proofPlanHash"],
+            "sourceVerification": source_verification(
+                workspace, plan=plan, overrides=overrides
+            ),
+            "microproofGateEvaluated": False,
+            "readinessEvaluated": False,
+            "nextAction": "use proof status --integrity strict for proof readiness",
+        }
+    media_inputs = canonical_proof_media_inputs(workspace, plan)
+    media_inputs.update(overrides)
+    result = proof_build_status(
+        workspace=workspace,
+        proof_plan=plan,
+        media_inputs=media_inputs,
+        microproof_gate=args.microproof_gate,
+        render_port=create_timeline_render_port(),
+    )
+    return {
+        **result,
+        "integrity": {
+            "requestedMode": "strict",
+            "effectiveMode": "strict",
+            "scope": "proof-readiness",
+        },
+    }
+
+
 def _proof(args: argparse.Namespace) -> int:
     from avo.adapters.registry import default_proof_capability_registry
     from avo.timeline.component_instances import ComponentInstanceService
@@ -2352,6 +2417,9 @@ def _proof(args: argparse.Namespace) -> int:
         args.project, video_id=args.video_id or None
     )
     operation = args.proof_command
+    if operation == "status":
+        _emit(_proof_status(args, workspace))
+        return 0
     if operation == "iteration-record":
         request = _request(args.request)
         result = IterationLedgerService(workspace).record_iteration(
@@ -2446,23 +2514,6 @@ def _proof(args: argparse.Namespace) -> int:
         _emit(ProofPlanCompiler(workspace, registry).compile(request))
         return 0
     compiler = ProofPlanCompiler(workspace, registry)
-    if operation == "status":
-        if not args.proof_plan:
-            _emit({"status": "no-proof-plan-selected", "timeline": workspace.status()})
-        else:
-            plan = compiler.load(args.proof_plan)
-            media_inputs = canonical_proof_media_inputs(workspace, plan)
-            media_inputs.update(_proof_media_inputs(args.media_input))
-            _emit(
-                proof_build_status(
-                    workspace=workspace,
-                    proof_plan=plan,
-                    media_inputs=media_inputs,
-                    microproof_gate=args.microproof_gate,
-                    render_port=create_timeline_render_port(),
-                )
-            )
-        return 0
     plan = compiler.load(args.proof_plan)
     media_inputs = canonical_proof_media_inputs(workspace, plan)
     media_inputs.update(_proof_media_inputs(args.media_input))
@@ -2631,7 +2682,7 @@ def _run_cli(args: argparse.Namespace) -> int:
         "trim": _trim,
         "pipeline": _pipeline,
         "timeline": _timeline,
-        "sync": _sync,
+        "sync": _sync_dispatch,
         "cmap": _cmap,
         "bmap": _bmap,
         "tracks": _tracks,

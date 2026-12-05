@@ -27,6 +27,13 @@ rawDir: /path/to/footage
 
 Optional: list external audio paths in project notes
 
+Use `avo cli sync source-check --project <avo.project.json>` to observe the
+retained path, name and size without reading media bytes. Add
+`--integrity strict` to compare a fresh SHA-256 with the retained digest, and
+repeat `--source-id` to limit the check to known sources. This command does
+not inventory, relink, validate Sync or unlock a proof. `proof status` without
+`--integrity strict` likewise reports observations only, not readiness.
+
 ---
 
 ## Instructions

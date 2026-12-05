@@ -222,6 +222,16 @@ def _core_bridge_defs() -> list[BridgeToolDef]:
         ),
         # --- sync ---
         _tool(
+            "avo_sync_source_check",
+            "sync",
+            "source-check",
+            "Observe retained source path, filename and size by default; opt into strict SHA-256.",
+            extra_params=(
+                ParamSpec("source_id", list[str] | None, default=None),
+                ParamSpec("integrity", str | None, default=None),
+            ),
+        ),
+        _tool(
             "avo_sync_inventory",
             "sync",
             "inventory",
