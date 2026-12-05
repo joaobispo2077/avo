@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://avo.local/schemas/avo.artcraft-profile.schema.json",
+  "$ref": "#/$defs/profile",
+  "$defs": {
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "app", "operation", "mode", "required", "jobSpecRef"],
+      "properties": {
+        "id": {"$ref": "avo.artcraft.schema.json#/$defs/id"},
+        "app": {"enum": ["filmcraft", "anicraft", "effectcraft", "photocraft", "lightcraft"]},
+        "operation": {"$ref": "avo.artcraft.schema.json#/$defs/id"},
+        "mode": {"enum": ["cli", "json-lines", "host-mcp", "guided"]},
+        "required": {"type": "boolean"},
+        "jobSpecRef": {"$ref": "avo.artcraft.schema.json#/$defs/relativePath"},
+        "specSha256": {"$ref": "avo.artcraft.schema.json#/$defs/hash"}
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "steps"],
+      "properties": {
+        "version": {"const": 1},
+        "steps": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/step"}}
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "requestId", "profileHash", "profile"],
+      "properties": {
+        "runId": {"type": "string", "minLength": 1},
+        "requestId": {"$ref": "avo.artcraft.schema.json#/$defs/id"},
+        "profileHash": {"$ref": "avo.artcraft.schema.json#/$defs/hash"},
+        "profile": {"$ref": "#/$defs/profile"}
+      }
+    }
+  }
+}

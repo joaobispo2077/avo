@@ -421,6 +421,9 @@ def _add_pipeline_entry_args(parser, operation):
 
         parser.add_argument("--motion-engine", choices=ENGINE_IDS)
         parser.add_argument("--new-request", action="store_true")
+        profile = parser.add_mutually_exclusive_group()
+        profile.add_argument("--artcraft-profile", type=Path)
+        profile.add_argument("--no-artcraft-profile", action="store_true")
         parser.add_argument("--cost-context", type=cost_context_argument)
         parser.add_argument("--direction")
         parser.add_argument("--brief-context", type=Path)
@@ -480,6 +483,7 @@ def _initialize_pipeline_run(pipeline, args: argparse.Namespace) -> dict:
     from avo.direction_cli import prepare_pipeline
     from avo.motion import inspect_motion
 
+    selected_profile = _pipeline_artcraft_intent(pipeline, args)
     shown = inspect_motion(
         project=workspace.project_path, invocation=args.motion_engine
     )
@@ -496,12 +500,36 @@ def _initialize_pipeline_run(pipeline, args: argparse.Namespace) -> dict:
         motion_selection=shown["selection"],
         new_request=args.new_request or changed_explicit_engine,
     )
+    if selected_profile:
+        pipeline.run_store.bind_artcraft_profile(
+            selected_profile[0], new_request=args.new_request
+        )
+        result = pipeline.status()
     _pipeline_cost_context(workspace, result, getattr(args, "cost_context", None))
     result["briefingPreparation"] = preparation
     result["motion"] = inspect_motion(
         project=workspace.project_path, invocation=args.motion_engine
     )
     return result
+
+
+def _pipeline_artcraft_intent(pipeline, args):
+    path = args.artcraft_profile
+    if path is None and not args.no_artcraft_profile:
+        return None
+    if path is None and not args.new_request:
+        raise ValueError("--no-artcraft-profile requires --new-request")
+    from avo.timeline.artcraft_profile import read_profile, require_profile_change
+
+    profile = (
+        read_profile(pipeline.workspace.raw_dir, path) if path is not None else None
+    )
+    if pipeline.run_store.path.is_file():
+        existing = pipeline.run_store.load().get("executionChoices") or {}
+        require_profile_change(
+            existing.get("artcraft"), profile, new_request=args.new_request
+        )
+    return (profile,)
 
 
 def _pipeline_cost_context(workspace, result, descriptor):
@@ -533,6 +561,11 @@ def _pipeline_import_requested(args):
                 "OTIO_INPUT_INVALID", "Import options require --timeline-import"
             )
         return False
+    if args.artcraft_profile or args.no_artcraft_profile:
+        raise ImportError(
+            "OTIO_INPUT_INVALID",
+            "ArtCraft profile and timeline import are separate choices",
+        )
     if any(
         (
             args.motion_engine,

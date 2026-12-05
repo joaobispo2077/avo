@@ -509,6 +509,11 @@ class TimelineWorkspace:
             from .lifecycle import PipelineRunStore
 
             run = PipelineRunStore(self.pipeline_run_path).load()
+            artcraft = (run.get("executionChoices") or {}).get("artcraft")
+            if artcraft:
+                from .artcraft_profile import profile_status
+
+                result["artcraft"] = profile_status(artcraft)
             result["pipeline"] = {
                 "runId": run["runId"],
                 "mainState": run["mainState"],

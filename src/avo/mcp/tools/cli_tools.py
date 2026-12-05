@@ -134,6 +134,8 @@ def _core_bridge_defs() -> list[BridgeToolDef]:
             destructive=True,
             extra_params=(
                 ParamSpec("motion_engine", str | None, default=None),
+                ParamSpec("artcraft_profile", str | None, default=None),
+                ParamSpec("clear_artcraft_profile", bool, default=False),
                 ParamSpec("new_request", bool, default=False),
                 ParamSpec("cost_context", dict[str, Any] | None, default=None),
                 ParamSpec("direction", str | None, default=None),

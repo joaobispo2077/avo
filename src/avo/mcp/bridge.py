@@ -30,6 +30,7 @@ _MRTR_KWARG_NAMES: frozenset[str] = frozenset(
 # Tool kwarg → CLI flag overrides (snake_case keys that are not 1:1 with --kebab).
 _FLAG_OVERRIDES: dict[str, str] = {
     "as_json": "--json",
+    "clear_artcraft_profile": "--no-artcraft-profile",
 }
 
 
