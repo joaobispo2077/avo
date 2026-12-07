@@ -48,7 +48,7 @@ def proof_request_scope(workspace):
     run = PipelineRunStore(Path(path)).load()
     choices = run.get("executionChoices") or {}
     scope = {"runId": run["runId"]}
-    for name in ("editingCraft", "motion"):
+    for name in ("editingCraft", "motion", "artcraft"):
         request = (choices.get(name) or {}).get("requestId")
         if request:
             scope[name] = request

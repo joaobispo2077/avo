@@ -166,6 +166,38 @@ class CheckedPreview:
         }
 
 
+def test_v2_retakes_remain_advisory_in_persisted_analysis(tmp_path):
+    class RepeatedSpeech(ObservedAnalysis):
+        def analyze(self, source, **request):
+            result = super().analyze(source, **request)
+            words = []
+            for start, sentence in [
+                (0.05, "Memória velocidade consumo."),
+                (0.5, "Agora compare memória velocidade consumo."),
+            ]:
+                for position, token in enumerate(sentence.split()):
+                    edge = start + 0.05 * position
+                    words.append({"start": edge, "end": edge + 0.035, "text": token})
+            return {
+                **result,
+                "pauseCandidates": [],
+                "language": "pt-BR",
+                "words": words,
+            }
+
+    service, revision = fixture_service(tmp_path, analysis_port=RepeatedSpeech())
+    result = service.analyze()
+    (summary,) = result["coverage"]["retakes"]
+    assert summary["advisoryCount"] == 1
+    assert summary["detector"] == "legacy-v1"
+    analysis = service.store.load_document(summary["analysisRef"])["payload"]
+    report = analysis["retakeDiscovery"]
+    proposal = service.store.load_document(result["proposalRef"])["payload"]
+    assert report["candidates"][0]["advisoryId"].startswith("retake-lead-")
+    assert proposal["occurrences"] == []
+    assert service.workspace.store("cmap").head_hash() == revision["contentHash"]
+
+
 def test_apply_requires_verified_exact_candidate_and_invalidates_dependents(tmp_path):
     preview = CheckedPreview(tmp_path / "candidate.json")
     service, revision = fixture_service(

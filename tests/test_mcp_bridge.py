@@ -38,6 +38,32 @@ def _project(tmp_path: Path, video_id: str = "mcp-bridge") -> Path:
     return path
 
 
+def test_fast_source_check_is_read_only_and_repeats_source_ids() -> None:
+    definition = next(
+        item for item in all_bridge_defs() if item.spec.name == "avo_sync_source_check"
+    )
+    assert definition.spec.destructive is False
+    assert kwargs_to_argv(
+        definition.cli_prefix,
+        {
+            "project": "project.json",
+            "source_id": ["camera", "mic"],
+            "integrity": "strict",
+        },
+    ) == [
+        "sync",
+        "source-check",
+        "--project",
+        "project.json",
+        "--source-id",
+        "camera",
+        "--source-id",
+        "mic",
+        "--integrity",
+        "strict",
+    ]
+
+
 def test_kwargs_to_argv_maps_flags_and_omits_empty() -> None:
     argv = kwargs_to_argv(
         ("pipeline", "stage"),

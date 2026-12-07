@@ -43,6 +43,8 @@ Paths are absolute; `--json` is available.
 | `animation code-drawn-snapshot` | `--composition <composition.json> --frame <index> --output <new.png>`, optional `--input-lock <lock>` |
 | `animation code-drawn-render` | `--composition <composition.json> --input-lock <lock> --output <new.mkv>` |
 | `pipeline run` | `--project <avo.project.json>`, optional `--motion-engine <id>` / `--new-request` |
+| `sync source-check` | `--project <avo.project.json>`, optional repeatable `--source-id`, `--integrity fast\|strict` |
+| `proof status` | `--project <avo.project.json>`, optional `--proof-plan <ref>`, `--integrity fast\|strict`. Fast is observational only. |
 | `animation author` | `--project <avo.project.json> --strategy <json> --actor <actor> --reason <reason>`, optional `--motion-engine <id>` agreeing with source `framework` |
 
 IDs are exactly `hyperframes`, `remotion`, `code-drawn`. HyperFrames is the

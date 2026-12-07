@@ -162,6 +162,12 @@ and allow native Watch to reuse only those local passes whose actual inputs
 still match. Overview, technical QC and approval remain candidate-specific.
 See [initial cut proof execution](../../docs/initial-cut-proof-execution.md).
 
+An explicit `pipeline run --artcraft-profile <absolute-profile.json>` can pin
+a profile and show its selected steps in status. It does not launch apps or
+admit their outputs. Retain a selection by omitting the flag. Replace or clear
+it with `--new-request` and an explicit new profile or `--no-artcraft-profile`.
+Do not combine the profile selector with `--timeline-import`.
+
 ## Optional artistic start
 
 Accept `--direction none|builtin:<id>@<version>|provider:<id>@r0001|references`, `--brief-context <json>` and repeatable `--direction-reference <descriptor-json>`. Delegate to native pipeline run/briefstart. No selector on an unbound project means raw startup; omission on a bound project retains its exact selected brief. A requested change stays proposed until an exact project decision; never auto-accept or silently choose latest. Present up to three material context questions and two or three concrete options (or a justified singleton), with the complete short view at most 600 visible words.
