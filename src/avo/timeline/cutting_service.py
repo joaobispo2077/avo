@@ -29,6 +29,7 @@ from .cutting_take_proposals import propose_retakes
 from .lifecycle import PipelineRunStore
 from .ports import BoundaryVerificationPort
 from .preparation import coverage_protections, inspect_speech_coverage
+from .retake_discovery import discover_retakes
 from .store import now_iso, serialized_timeline
 
 
@@ -50,6 +51,21 @@ def _content_reports(request, content):
     if request.get("targetDurationMs") is not None or request.get("editorialUnits"):
         return [content]
     return []
+
+
+def _retake_summaries(analyses, analysis_refs):
+    return [
+        {
+            "analysisRef": analysis_refs[segment],
+            "detector": "legacy-v1",
+            "advisoryDetector": report["detector"],
+            "advisoryStatus": report["status"],
+            "advisoryCount": len(report["candidates"]),
+            "omitted": report["omitted"],
+        }
+        for segment, analysis in analyses.items()
+        for report in (analysis["retakeDiscovery"],)
+    ]
 
 
 def _validated_request(request, operation="analyze"):
@@ -523,6 +539,7 @@ class CuttingService:
                 "unobservedSources": sorted(set(unobserved)),
                 "joinCount": len(joins),
                 "scope": scope,
+                "retakes": _retake_summaries(analyses, analysis_refs),
                 "speech": [
                     {
                         "sourceId": analysis["speechCoverage"]["binding"][
@@ -699,6 +716,9 @@ class CuttingService:
                 source_range=segment_range(segment),
                 routing=source.get("streamMetadata", {}).get("audioSelection") or {},
                 sync_ref=sync_ref,
+            )
+            analysis["retakeDiscovery"] = discover_retakes(
+                analysis, language=self.policy.effective.get("language")
             )
             analysis_ref = self.store.save_document(
                 make_document("source-analysis", analysis)

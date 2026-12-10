@@ -80,6 +80,9 @@
         "motion": {
           "$ref": "avo.motion.schema.json#/$defs/runSelection"
         },
+        "artcraft": {
+          "$ref": "https://avo.local/schemas/avo.artcraft-profile.schema.json#/$defs/selection"
+        },
         "editingCraft": {
           "$ref": "avo.editing-craft-run.schema.json"
         }

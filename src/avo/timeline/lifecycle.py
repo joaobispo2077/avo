@@ -378,12 +378,20 @@ class PipelineRunStore:
         self.clock = clock or now_iso
 
     def _validate(self, document):
-        from .contracts import ContractError, validate_document
+        from .contracts import ContractError, content_hash, validate_document
 
         try:
             validate_document(document, "avo.pipeline-run.schema.json")
         except ContractError as exc:
             raise LifecycleError(f"invalid pipeline run: {exc}") from exc
+        selected = (document.get("executionChoices") or {}).get("artcraft")
+        if selected and (selected["runId"], selected["profileHash"]) != (
+            document["runId"],
+            content_hash(selected["profile"]),
+        ):
+            raise LifecycleError(
+                "ArtCraft selection does not bind this run and profile"
+            )
         for choice in _motion_requests(document):
             if choice["runId"] != document["runId"]:
                 raise LifecycleError(
@@ -457,6 +465,38 @@ class PipelineRunStore:
             ) from exc
         self._validate(document)
         return document
+
+    @serialized_timeline(lambda self: self.path.parent)
+    def bind_artcraft_profile(self, profile, *, new_request=False):
+        from copy import deepcopy
+        from uuid import uuid4
+
+        from .artcraft_profile import require_profile_change
+        from .contracts import content_hash
+
+        current = self.load()
+        updated = deepcopy(current)
+        choices = updated.setdefault("executionChoices", {})
+        previous = choices.get("artcraft")
+        require_profile_change(previous, profile, new_request=new_request)
+        digest = content_hash(profile) if profile is not None else None
+        if (previous or {}).get("profileHash") == digest and not new_request:
+            return current
+        if previous:
+            updated.setdefault("extensions", {}).setdefault(
+                "artcraftProfileHistory", []
+            ).append(previous)
+        if profile is None:
+            choices.pop("artcraft", None)
+        else:
+            choices["artcraft"] = {
+                "runId": current["runId"],
+                "requestId": f"artcraft-{uuid4().hex}",
+                "profileHash": digest,
+                "profile": profile,
+            }
+        updated["updatedAt"] = self.clock()
+        return self._write(updated, expected_updated_at=current["updatedAt"])
 
     @serialized_timeline(lambda self: self.path.parent)
     def bind_motion_selection(self, selection, *, request_id=None, new_request=False):
