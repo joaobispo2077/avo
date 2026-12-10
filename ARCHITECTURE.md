@@ -176,7 +176,34 @@ checkpoint store does not import adapters, does not implement a second
 scheduler and never serves as source media. Focused coverage lives in the
 proof checkpoint, microproof batch guard and native Watch checkpoint tests.
 
+## Retained source observations
+
+`sync source-check` and fast `proof status` use current original-media
+metadata rather than adapters or proof preflight. Fast compares the expected
+locator and byte length without opening the media. Strict source observation
+uses a fresh fingerprint stage and checks for changes while reading. Explicit
+strict proof status retains full preflight semantics. Observations cannot
+authorize sync, source admission, cleanup, rendering or publication.
+
+## ArtCraft profile selection
+
+A project can explicitly pin a versioned ArtCraft profile to the existing
+pipeline run. Selection seals owned job documents by digest and records
+replacement history. Status projects the retained choice without discovery,
+execution or approval. Native dispatch, multi-source FilmCraft import and
+per-app proof admission are separate qualification work. Neither the isolated
+app integrations nor the profile choice authorize automatic execution.
+
 ## Cutting evidence validation
+
+### Advisory retake discovery
+
+Cutting can compare bounded Portuguese word windows with Retake V2 during
+source analysis. The candidate search has no media or model port. It saves
+advisory IDs inside the existing immutable analysis record and exposes only a
+summary in trim output. The existing detector and corroborated proposal,
+preview and creator decision paths still own every actionable cut. Retake V2
+is not the actionable default before held-out qualification.
 
 Nested original-source ranges are validated once per distinct canonical JSON
 value within one cutting-document validation. Repeated acoustic evidence can

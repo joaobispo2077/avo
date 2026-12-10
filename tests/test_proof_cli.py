@@ -62,6 +62,52 @@ def test_missing_build_plan_returns_stable_structured_error(tmp_path, capsys):
     assert error["blocking"] is True
 
 
+def test_proof_status_default_does_not_resolve_media_and_strict_preserves_gate(
+    tmp_path, capsys, monkeypatch
+):
+    from avo.timeline import materialize
+    from avo.timeline.proof_plan import ProofPlanCompiler
+
+    project = _project(tmp_path)
+    plan = {
+        "proofPlanHash": "f" * 64,
+        "canonicalInputLock": {"source:camera": "a" * 64},
+    }
+    calls = []
+    monkeypatch.setattr(ProofPlanCompiler, "load", lambda *_: plan)
+    monkeypatch.setattr(
+        materialize,
+        "canonical_proof_media_inputs",
+        lambda *_: calls.append("resolved") or {},
+    )
+    monkeypatch.setattr(
+        materialize,
+        "proof_build_status",
+        lambda **_: {"status": "ready-for-full-build"},
+    )
+    argv = [
+        "proof",
+        "status",
+        "--project",
+        str(project),
+        "--proof-plan",
+        "plan",
+        "--microproof-gate",
+        "gate",
+    ]
+    assert main(argv) == 0
+    fast = json.loads(capsys.readouterr().out)
+    assert fast["status"] == "observation-only"
+    assert fast["microproofGateEvaluated"] is False
+    assert fast["readinessEvaluated"] is False
+    assert not calls
+    assert main([*argv, "--integrity", "strict"]) == 0
+    strict = json.loads(capsys.readouterr().out)
+    assert strict["status"] == "ready-for-full-build"
+    assert strict["integrity"]["effectiveMode"] == "strict"
+    assert calls == ["resolved"]
+
+
 def test_status_and_project_local_scaffold_are_operational(tmp_path, capsys):
     project = _project(tmp_path)
     assert main(["proof", "status", "--project", str(project)]) == 0

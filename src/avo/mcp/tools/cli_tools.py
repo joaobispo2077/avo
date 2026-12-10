@@ -134,6 +134,8 @@ def _core_bridge_defs() -> list[BridgeToolDef]:
             destructive=True,
             extra_params=(
                 ParamSpec("motion_engine", str | None, default=None),
+                ParamSpec("artcraft_profile", str | None, default=None),
+                ParamSpec("clear_artcraft_profile", bool, default=False),
                 ParamSpec("new_request", bool, default=False),
                 ParamSpec("cost_context", dict[str, Any] | None, default=None),
                 ParamSpec("direction", str | None, default=None),
@@ -221,6 +223,16 @@ def _core_bridge_defs() -> list[BridgeToolDef]:
             ),
         ),
         # --- sync ---
+        _tool(
+            "avo_sync_source_check",
+            "sync",
+            "source-check",
+            "Observe retained source path, filename and size by default; opt into strict SHA-256.",
+            extra_params=(
+                ParamSpec("source_id", list[str] | None, default=None),
+                ParamSpec("integrity", str | None, default=None),
+            ),
+        ),
         _tool(
             "avo_sync_inventory",
             "sync",
