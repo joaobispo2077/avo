@@ -1,3 +1,17 @@
+# [1.26.0](https://github.com/joaobispo2077/avo/compare/v1.25.0...v1.26.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* **deps:** upgrade filelock to 4.3.3 ([c53e790](https://github.com/joaobispo2077/avo/commit/c53e790fec7f778ca8f51d100d83f1d7df44d285))
+
+
+### Features
+
+* **trim:** add advisory PT-BR retake discovery ([39452eb](https://github.com/joaobispo2077/avo/commit/39452eb391e76e1aac4878a48bd69a5da3a7ac77))
+* **sync:** default source observations to path and size ([657cf0a](https://github.com/joaobispo2077/avo/commit/657cf0a5a663c14a50cb8a3e7a1cf53d5a0149f5))
+* **pipeline:** pin explicit ArtCraft profiles ([8e26d30](https://github.com/joaobispo2077/avo/commit/8e26d30c653149a0918b25906e66c274c62c19d4))
+
 # [1.25.0](https://github.com/joaobispo2077/avo/compare/v1.24.0...v1.25.0) (2026-12-04)
 
 
