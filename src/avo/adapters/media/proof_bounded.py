@@ -18,7 +18,13 @@ from avo.timeline.contracts import file_fingerprint, fingerprint_stage
 from avo.timeline.proof_validation_stage import in_proof_validation_batch
 
 from .proof_precision import picture_bytes, picture_format
-from .proof_stream import ManagedProcess, StorageBudget, copy_frames, pump_file
+from .proof_stream import (
+    ManagedProcess,
+    StorageBudget,
+    copy_frames,
+    pump_file,
+    transfer_frames,
+)
 
 MAX_CHUNK_FRAMES = 60
 _MIX_OBSERVER = ContextVar("placed_mix_observer", default=None)
@@ -95,8 +101,7 @@ class _PictureCursor:
             raise
 
     def take(self, path, frames, monitor):
-        if not 0 < frames <= self.remaining:
-            raise RuntimeError("Placement cursor would consume outside its extent")
+        self._require_frames(frames)
         copy_frames(
             self.process.stdout,
             path,
@@ -105,10 +110,28 @@ class _PictureCursor:
             verify_eof=frames == self.remaining,
             monitor=monitor,
         )
+        self._advance(frames)
+        return {"path": path, "width": self.width, "height": self.height}
+
+    def transfer(self, destination, frames):
+        self._require_frames(frames)
+        transfer_frames(
+            self.process.stdout,
+            destination,
+            bytes_per_frame=self.bytes_per_frame,
+            frame_count=frames,
+            verify_eof=frames == self.remaining,
+        )
+        self._advance(frames)
+
+    def _require_frames(self, frames):
+        if not 0 < frames <= self.remaining:
+            raise RuntimeError("Placement cursor would consume outside its extent")
+
+    def _advance(self, frames):
         self.remaining -= frames
         if self.remaining == 0:
             self.stack.close()
-        return {"path": path, "width": self.width, "height": self.height}
 
     def close(self):
         if self.remaining:
@@ -188,6 +211,13 @@ def _candidate_size(candidate):
     return candidate.stat().st_size if candidate.exists() else 0
 
 
+def _placement_cursor(cursors, source, diagnostics, spec, fps, ordinal):
+    identity = source["item"]["placementId"]
+    if identity not in cursors:
+        cursors[identity] = _PictureCursor(source, diagnostics, spec, fps, ordinal)
+    return cursors[identity]
+
+
 def _stage_chunk(
     sources, cursors, directory, diagnostics, spec, fps, first, last, monitor
 ):
@@ -196,14 +226,12 @@ def _stage_chunk(
         if not _intersect(source, first, last):
             continue
         item = source["item"]
-        identity = item["placementId"]
-        if identity not in cursors:
-            cursors[identity] = _PictureCursor(source, diagnostics, spec, fps, ordinal)
+        cursor = _placement_cursor(cursors, source, diagnostics, spec, fps, ordinal)
         region = item["outputRange"]
         start = max(first, region["startFrame"])
         end = min(last, region["endFrameExclusive"])
         path = directory / f"layer-{ordinal:04d}.bgra"
-        descriptor = cursors[identity].take(path, end - start, monitor)
+        descriptor = cursor.take(path, end - start, monitor)
         staged.append(
             (
                 {
@@ -214,6 +242,78 @@ def _stage_chunk(
             )
         )
     return staged
+
+
+def _opaque_chunk_source(sources, spec, first, last, masks):
+    if "pixelFormat" in spec or masks is not None:
+        return None
+    top = next((s for s in reversed(sources) if _intersect(s, first, last)), None)
+    if top is None:
+        return None
+    item = top["item"]
+    region = item["outputRange"]
+    if all(
+        (
+            item["mediaKind"] == "video",
+            top.get("sourcePixelsOpaque") is True,
+            "pictureTransform" not in item,
+            "pictureFade" not in item,
+            region["startFrame"] <= first,
+            region["endFrameExclusive"] >= last,
+        )
+    ):
+        return top
+    return None
+
+
+def _transfer_opaque_chunk(
+    sources, cursors, diagnostics, spec, fps, first, last, selected, encoder
+):
+    # Advance every active cursor on its normal clock, even if another layer
+    # covers it. The selected padded BGRA layer already fills the full canvas.
+    for ordinal, source in enumerate(sources):
+        if not _intersect(source, first, last):
+            continue
+        region = source["item"]["outputRange"]
+        count = min(last, region["endFrameExclusive"]) - max(
+            first, region["startFrame"]
+        )
+        cursor = _placement_cursor(cursors, source, diagnostics, spec, fps, ordinal)
+        cursor.transfer(encoder if source is selected else None, count)
+    encoder.flush()
+
+
+def _compose_chunk(
+    sources,
+    cursors,
+    directory,
+    diagnostics,
+    spec,
+    fps,
+    first,
+    last,
+    monitor,
+    privacy_masks,
+    encoder,
+):
+    from . import proof_placed as placed
+
+    staged = _stage_chunk(
+        sources, cursors, directory, diagnostics, spec, fps, first, last, monitor
+    )
+    picture = directory / "picture.bgra"
+    monitor()
+    placed._compose_picture(
+        staged, picture, spec, fps, (first, last), privacy_masks, raw=True
+    )
+    scratch = sum(p.stat().st_size for p in directory.iterdir())
+    monitor()
+    written = pump_file(picture, encoder)
+    if written != (last - first) * spec["width"] * spec["height"] * picture_bytes(spec):
+        raise RuntimeError("Final encoder input frame count differs")
+    for path in directory.iterdir():
+        path.unlink()
+    return scratch
 
 
 def _stream_picture(
@@ -255,6 +355,9 @@ def _stream_picture(
     )
     cursors = {}
     frames, chunks, peak_scratch = 0, 0, 0
+    privacy_masks = placed._layout_operation(execution)["parameters"].get(
+        "privacyMasks"
+    )
 
     def monitor():
         size = _candidate_size(candidate)
@@ -276,40 +379,38 @@ def _stream_picture(
                     candidate_size=_candidate_size(candidate),
                 )
                 last = frames + count
-                staged = _stage_chunk(
-                    sources,
-                    cursors,
-                    directory,
-                    diagnostics,
-                    spec,
-                    fps,
-                    frames,
-                    last,
-                    monitor,
+                opaque = _opaque_chunk_source(
+                    possible, spec, frames, last, privacy_masks
                 )
-                picture = directory / "picture.bgra"
-                monitor()
-                placed._compose_picture(
-                    staged,
-                    picture,
-                    spec,
-                    fps,
-                    (frames, last),
-                    placed._layout_operation(execution)["parameters"].get(
-                        "privacyMasks"
-                    ),
-                    raw=True,
-                )
-                scratch = sum(p.stat().st_size for p in directory.iterdir())
-                peak_scratch = max(peak_scratch, scratch)
-                monitor()
-                written = pump_file(picture, encoder.stdin)
-                if written != count * spec["width"] * spec["height"] * picture_bytes(
-                    spec
-                ):
-                    raise RuntimeError("Final encoder input frame count differs")
-                for path in directory.iterdir():
-                    path.unlink()
+                if opaque is None:
+                    scratch = _compose_chunk(
+                        sources,
+                        cursors,
+                        directory,
+                        diagnostics,
+                        spec,
+                        fps,
+                        frames,
+                        last,
+                        monitor,
+                        privacy_masks,
+                        encoder.stdin,
+                    )
+                    peak_scratch = max(peak_scratch, scratch)
+                else:
+                    monitor()
+                    _transfer_opaque_chunk(
+                        sources,
+                        cursors,
+                        diagnostics,
+                        spec,
+                        fps,
+                        frames,
+                        last,
+                        opaque,
+                        encoder.stdin,
+                    )
+                    monitor()
                 frames, chunks = last, chunks + 1
                 # Diagnostics survive failure without retaining consumed scratch.
                 (diagnostics / "progress.json").write_text(

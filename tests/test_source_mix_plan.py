@@ -11,7 +11,7 @@ from tests.test_import_audio_tail import tail_snapshot
 from tests.test_proof_plan import regression_contract, workspace_with_heads
 
 
-def mix_workspace(tmp_path, monkeypatch):
+def mix_workspace(tmp_path, monkeypatch, *, dialogue_source_channel=None):
     monkeypatch.setattr(
         "avo.timeline.import_evidence.verify_import_origin", lambda *_args: None
     )
@@ -36,6 +36,8 @@ def mix_workspace(tmp_path, monkeypatch):
         "gainDeltaDb": 1.5,
         "peakCeilingDeltaDb": 1.5,
     }
+    if dialogue_source_channel is not None:
+        adjustment["dialogueSourceChannel"] = dialogue_source_channel
     workspace.store("tracks").append_revision(
         snapshot={"audioTracks": {"layers": [], "sourceMixAdjustments": [adjustment]}},
         actor="test",
@@ -57,10 +59,13 @@ def gain(graph):
     return next(op["parameters"] for op in graph["operations"] if op["kind"] == "gain")
 
 
+@pytest.mark.parametrize("channel", [None, 0, 1])
 def test_compiler_applies_current_tracks_mix_without_changing_cmap_or_request(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, channel
 ):
-    workspace, request, _ = mix_workspace(tmp_path, monkeypatch)
+    workspace, request, _ = mix_workspace(
+        tmp_path, monkeypatch, dialogue_source_channel=channel
+    )
     before = deepcopy(request)
     cmap_index = deepcopy(workspace.store("cmap").load_index())
     plan = ProofPlanCompiler(workspace).compile(
@@ -68,13 +73,19 @@ def test_compiler_applies_current_tracks_mix_without_changing_cmap_or_request(
     )
     assert gain(plan["audioGraph"])["gainDb"] == 11.5
     assert gain(plan["audioGraph"])["peakCeilingDbfs"] == -3
-    assert plan["audioGraph"]["nodes"] == before["audioGraph"]["nodes"]
+    expected_nodes = deepcopy(before["audioGraph"]["nodes"])
+    if channel is not None:
+        (source,) = (node for node in expected_nodes if node["kind"] == "source")
+        source["channelMap"] = [channel, channel]
+    assert plan["audioGraph"]["nodes"] == expected_nodes
     assert request == before
     assert workspace.store("cmap").load_index() == cmap_index
 
 
 def test_cut_proof_keeps_the_approved_cmap_mix(tmp_path, monkeypatch):
-    workspace, request, _ = mix_workspace(tmp_path, monkeypatch)
+    workspace, request, _ = mix_workspace(
+        tmp_path, monkeypatch, dialogue_source_channel=1
+    )
     request["checkpoint"] = "cut-proof"
     plan = ProofPlanCompiler(workspace).compile(
         request, regression_contract=regression_contract()
@@ -92,13 +103,22 @@ def test_compiler_rejects_a_second_application_of_source_mix(tmp_path, monkeypat
     assert error.value.code == "PROOF_SOURCE_MIX_INVALID"
 
 
+@pytest.mark.parametrize("tampered", ["gain", "channel"])
 def test_preflight_binds_mix_controls_even_if_graph_hash_is_recomputed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, tampered
 ):
-    workspace, request, source = mix_workspace(tmp_path, monkeypatch)
+    workspace, request, source = mix_workspace(
+        tmp_path, monkeypatch, dialogue_source_channel=1
+    )
     compiler = ProofPlanCompiler(workspace)
     plan = compiler.compile(request, regression_contract=regression_contract())
-    gain(plan["audioGraph"])["gainDb"] -= 1
+    if tampered == "gain":
+        gain(plan["audioGraph"])["gainDb"] -= 1
+    else:
+        (node,) = (
+            node for node in plan["audioGraph"]["nodes"] if node["kind"] == "source"
+        )
+        node["channelMap"] = [0, 1]
     plan["proofPlanHash"] = document_hash_excluding(plan, "proofPlanHash")
     result = compiler.preflight(
         plan,

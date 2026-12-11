@@ -80,7 +80,7 @@ def _operation(execution):
     return parameters["placements"], last
 
 
-def _placement_fields(item):
+def _placement_fields(item, execution, fps):
     required = {
         "placementId",
         "trackId",
@@ -105,11 +105,27 @@ def _placement_fields(item):
         "title",
     }:
         raise RuntimeError("Unsupported source-layout placement or treatment")
+    if item.get("pictureSampling") == "timestamp-cfr" and (
+        execution.get("checkpoint") not in {"motion-proof", "pre-master", "deliver"}
+        or execution.get("sourceAssemblyPolicy") != "preserve-import"
+        or item["mediaKind"] != "video"
+        or "pictureEndGapFrames" in item
+        or fps != 60
+    ):
+        raise RuntimeError(
+            "Timestamp sampling requires supplemental post-cut 60 fps video"
+        )
+    _placement_source_rate(item, fps)
+    _placement_identity(item)
+
+
+def _placement_source_rate(item, fps):
+    if item.get("pictureSampling") == "timestamp-cfr":
+        return fps
     try:
-        picture_source_rate(item, Fraction(1))
+        return picture_source_rate(item, fps)
     except ValueError as exc:
         raise RuntimeError("Unsupported source-layout picture sampling") from exc
-    _placement_identity(item)
 
 
 def _placement_identity(item):
@@ -163,15 +179,15 @@ def _require_square_pixels(metadata):
 
 
 def _actual_picture_clock(item, path, stream, cache, fps):
-    fps = picture_source_rate(item, fps)
+    fps = _placement_source_rate(item, fps)
     metadata = next(
         value
         for value in cache[str(path.resolve())]["streams"]
         if value["index"] == stream
     )
     _require_square_pixels(metadata)
-    if item["mediaKind"] == "still":
-        return
+    if item["mediaKind"] == "still" or item.get("pictureSampling") == "timestamp-cfr":
+        return metadata
     try:
         rates = [Fraction(metadata[key]) for key in ("r_frame_rate", "avg_frame_rate")]
     except (KeyError, ValueError, ZeroDivisionError) as exc:
@@ -190,15 +206,17 @@ def _actual_picture_clock(item, path, stream, cache, fps):
     _, last = _source_frames(item, fps)
     if last > evidence.get("presentationFrameCount", evidence["packetCount"]):
         raise RuntimeError("Source-layout exceeds verified available picture frames")
+    return metadata
 
 
 def _admit_picture(execution, items, total, fps, cache):
     from . import proof_executor as native
+    from .camera import _SOURCE_BITS
     from .still_probe import verify_literal_still
 
     admitted = []
     for item in items:
-        _placement_fields(item)
+        _placement_fields(item, execution, fps)
         start, end = native._bounds(
             item["outputRange"], "startFrame", "endFrameExclusive"
         )
@@ -206,7 +224,7 @@ def _admit_picture(execution, items, total, fps, cache):
             validate_picture_operations(item, end - start)
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
-        source_fps = picture_source_rate(item, fps)
+        source_fps = _placement_source_rate(item, fps)
         first, last = _source_frames(item, source_fps)
         if end > total or (
             item["mediaKind"] in {"video", "title"}
@@ -231,9 +249,16 @@ def _admit_picture(execution, items, total, fps, cache):
         path, stream = native._source(
             item, execution["canonicalInputLock"], cache, literal_still=still
         )
-        _actual_picture_clock(item, path, stream, cache, fps)
+        metadata = _actual_picture_clock(item, path, stream, cache, fps)
         admitted.append(
-            {"item": item, "path": path, "stream": stream, "first": first, "last": last}
+            {
+                "item": item,
+                "path": path,
+                "stream": stream,
+                "first": first,
+                "last": last,
+                "sourcePixelsOpaque": metadata.get("pix_fmt") in _SOURCE_BITS,
+            }
         )
     _validate_layers(items)
     return admitted
@@ -333,7 +358,7 @@ def _picture_arguments(source, spec, fps, *, start_frame=0, stop_frame=None):
     still = item["mediaKind"] == "still"
     arguments = ["-loop", "1", "-framerate", str(fps)] if still else []
     first, last = (0, count) if still else (source["first"], source["last"])
-    source_fps = picture_source_rate(item, fps)
+    source_fps = _placement_source_rate(item, fps)
     last = min(last, first + -(-(count * source_fps) // fps))
     sampling = f"fps={fps}:start_time=0:round=near," if source_fps != fps else ""
     transform = _scaled_transform(item, spec)
@@ -344,13 +369,16 @@ def _picture_arguments(source, spec, fps, *, start_frame=0, stop_frame=None):
         f"pad={spec['width']}:{spec['height']}:(ow-iw)/2:(oh-ih)/2:black"
     )
     pixels = source_pixel_filter(source, spec, _picture_fades(item, original_count))
+    if item.get("pictureSampling") == "timestamp-cfr":
+        # Sample the whole source clock before trimming so a bounded render has
+        # the same rounding phase as its full-length placement.
+        source_clock = f"setpts=PTS-STARTPTS,fps={fps}:start_time=0:round=near,"
+    elif item.get("pictureEndGapFrames"):
+        source_clock = f"fps={source_fps}:start_time=0:round=near:eof_action=pass,"
+    else:
+        source_clock = ""
     filters = (
-        (
-            f"fps={source_fps}:start_time=0:round=near:eof_action=pass,"
-            if item.get("pictureEndGapFrames")
-            else ""
-        )
-        + f"trim=start_frame={first}:end_frame={last},"
+        f"{source_clock}trim=start_frame={first}:end_frame={last},"
         f"settb=expr={source_fps.denominator}/{source_fps.numerator},setpts=N,"
         f"{sampling}"
         f"settb=expr={fps.denominator}/{fps.numerator},setpts=N,trim=end_frame={count},"

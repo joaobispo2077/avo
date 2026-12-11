@@ -23,6 +23,7 @@ from avo.audio_restoration import (
     validate_dialogue_treatment_policy,
 )
 from avo.capabilities import default_proof_capability_registry
+from avo.loudness_profiles import limiter_filter_for
 from avo.timeline.contracts import file_fingerprint, fingerprint_stage
 from avo.timeline.proof_validation_stage import (
     in_proof_validation_batch,
@@ -404,10 +405,42 @@ def _output_settings(execution: dict) -> tuple:
         valid = codecs[0] in {"libx264", "h264_nvenc"} and codecs[1] == "aac"
     if not valid:
         raise RuntimeError("Unsupported ProofPlan output codec")
+    if "audioMastering" in spec:
+        _require_placed_mastering(execution)
     _require_output_pixel_format(spec, conformance)
     if not execution["audioGraph"]["singleFinalEncode"]:
         raise RuntimeError("ProofPlan requires one final audio encode")
     return spec, fps, rate
+
+
+def _require_placed_mastering(execution):
+    spec = execution["output"]
+    operations = execution.get("videoGraph", {}).get("operations", [])
+    if (
+        spec["audioCodec"] != "aac"
+        or execution.get("checkpoint") == "cut-proof"
+        or not any(op["kind"] == "source-layout" for op in operations)
+    ):
+        raise RuntimeError("Proof audio mastering requires a placed finishing AAC mix")
+    _mastering_filter(spec["audioMastering"])
+
+
+def _mastering_filter(policy):
+    required = {"gainDb", "peakCeilingDbfs"}
+    if not isinstance(policy, dict) or not required <= policy.keys() <= required | {
+        "perceptualNoiseSubstitution"
+    }:
+        raise RuntimeError("Proof audio mastering requires gain and peak ceiling")
+    if type(policy.get("perceptualNoiseSubstitution", True)) is not bool:
+        raise RuntimeError(
+            "Proof audio mastering noise substitution requires a boolean"
+        )
+    for key, lower, upper in (("gainDb", -12, 12), ("peakCeilingDbfs", -12, -1)):
+        value = policy[key]
+        if type(value) not in (int, float) or not lower <= value <= upper:
+            raise RuntimeError(f"Proof audio mastering {key} is outside its bounds")
+    limiter = limiter_filter_for(policy["peakCeilingDbfs"], latency_compensated=True)
+    return f"volume={policy['gainDb']:g}dB,{limiter},"
 
 
 def _audio_operations(graph: dict) -> tuple:
@@ -1069,6 +1102,9 @@ def _encode_arguments(spec, fps, count):
             "-profile:v",
             "high",
         ]
+    mastering = spec.get("audioMastering", {})
+    if "perceptualNoiseSubstitution" in mastering:
+        arguments += ["-aac_pns", str(int(mastering["perceptualNoiseSubstitution"]))]
     # MP4's default millisecond movie clock can truncate an AAC tail at a frame edge.
     return arguments + [
         "-color_range",
@@ -1113,7 +1149,12 @@ def _final_arguments(
     display = ",setsar=1" if "pixelFormat" in spec else ""
     video = f"[0:v:0]settb=expr={timebase},setpts=N,format={working_format}{display}[picture]"
     audio_index = 1 + len(extra) // 2 if mixed_audio is not None else 0
-    audio = f"[{audio_index}:a:0]asetpts=N/SR/TB[a]"
+    audio_filter = ""
+    if "audioMastering" in spec:
+        if mixed_audio is None:
+            raise RuntimeError("Proof audio mastering needs the same-proof PCM mix")
+        audio_filter = _mastering_filter(spec["audioMastering"])
+    audio = f"[{audio_index}:a:0]{audio_filter}asetpts=N/SR/TB[a]"
     encode_arguments = _encode_arguments(spec, fps, wend - wstart)
     # A frame-count output stop can discard a final PCM packet, including when
     # a stateful dialogue filter changes packet boundaries. Let finite audio end.

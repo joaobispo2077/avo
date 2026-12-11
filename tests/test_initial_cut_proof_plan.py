@@ -24,6 +24,55 @@ class Workspace(SimpleNamespace):
         return index
 
 
+@pytest.mark.parametrize(
+    "bound_field,bound_value",
+    [
+        (None, None),
+        ("placementId", "base-clip"),
+        ("trackId", "base-track"),
+        ("sourceId", "base-source"),
+        ("source", {"sha256": "a" * 64}),
+    ],
+)
+def test_timestamp_conform_is_exclusive_to_supplemental_originals(
+    bound_field, bound_value
+):
+    snapshot = {
+        "sourceAssemblyPolicy": "preserve-import",
+        "layoutMode": "placed",
+        "layout": {
+            "tracks": [{"trackId": "base-track"}],
+            "placements": [{"placementId": "base-clip"}],
+        },
+        "sources": [{"sourceId": "base-source", "fingerprint": {"sha256": "a" * 64}}],
+    }
+    placement = {
+        "placementId": "supplemental-clip",
+        "trackId": "supplemental-track",
+        "sourceId": "supplemental-original",
+        "source": {"sha256": "b" * 64},
+        "mediaKind": "video",
+        "pictureSampling": "timestamp-cfr",
+    }
+    request = {
+        "checkpoint": "pre-master",
+        "output": {"frameRate": {"num": 60, "den": 1}},
+        "videoGraph": {
+            "operations": [
+                {"kind": "source-layout", "parameters": {"placements": [placement]}}
+            ]
+        },
+    }
+    if bound_field is None:
+        ProofPlanCompiler._require_supplemental_picture_clock(request, snapshot)
+    else:
+        placement[bound_field] = bound_value
+        with pytest.raises(
+            ProofPlanError, match="bound original cut placement or clock"
+        ):
+            ProofPlanCompiler._require_supplemental_picture_clock(request, snapshot)
+
+
 def setup_cut(tmp_path):
     source = tmp_path / "camera.mkv"
     source.write_bytes(b"fingerprinted raw source")

@@ -278,6 +278,76 @@ def test_placed_microproof_is_exact_window_of_same_picture_and_pcm_graph(
     assert sorted(staged_counts) == [1, 12, 12, 19]
 
 
+def test_opaque_full_chunks_match_composited_picture(tmp_path, monkeypatch):
+    from avo.adapters.media import proof_bounded
+
+    execution = _fractional_execution(tmp_path, Fraction(60))
+    source = tmp_path / "opaque-video.mkv"
+    _encode(source, _picture_values(2, 36), fps="60")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(source),
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p",
+            str(tmp_path / "opaque-yuv.mkv"),
+        ],
+        check=True,
+    )
+    source = tmp_path / "opaque-yuv.mkv"
+    sha256 = file_fingerprint(source)["sha256"]
+    execution["canonicalInputLock"]["source:opaque"] = sha256
+    operation = execution["videoGraph"]["operations"][0]
+    operation["inputs"].append("opaque")
+    operation["parameters"]["placements"].append(
+        {
+            **deepcopy(operation["parameters"]["placements"][0]),
+            "placementId": "overlay",
+            "trackId": "overlay",
+            "sourceId": "opaque",
+            "source": {
+                "locator": str(source),
+                "sha256": sha256,
+                "streamIndex": 0,
+                "mediaClass": "source",
+                "ancestry": [],
+            },
+            "outputRange": {"startFrame": 2, "endFrameExclusive": 26},
+            "sourceRange": {
+                "startTicks": 5,
+                "endTicks": 29,
+                "timebase": {"num": 1, "den": 60},
+            },
+            "zOrder": 1,
+        }
+    )
+    monkeypatch.setattr(proof_bounded, "MAX_CHUNK_FRAMES", 6)
+    reference, direct = tmp_path / "reference.mkv", tmp_path / "direct.mkv"
+    compose = proof_placed._compose_picture
+    windows = []
+
+    def record(*args, **kwargs):
+        windows.append(args[4])
+        return compose(*args, **kwargs)
+
+    choose = proof_bounded._opaque_chunk_source
+    monkeypatch.setattr(proof_bounded, "_opaque_chunk_source", lambda *args: None)
+    proof_executor.execute_ffmpeg_proof(execution, reference)
+    monkeypatch.setattr(proof_bounded, "_opaque_chunk_source", choose)
+    monkeypatch.setattr(proof_placed, "_compose_picture", record)
+    proof_executor.execute_ffmpeg_proof(execution, direct)
+    assert windows == [(0, 6), (24, 30)]
+    np.testing.assert_array_equal(_decoded(direct), _decoded(reference))
+    np.testing.assert_array_equal(
+        _decoded(direct, audio=True), _decoded(reference, audio=True)
+    )
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -372,8 +442,7 @@ def test_literal_alpha_still_composites_over_moving_original_layers(tmp_path):
     np.testing.assert_allclose(_decoded(output), expected, atol=1)
 
 
-def _fractional_execution(tmp_path):
-    fps = Fraction(30000, 1001)
+def _fractional_execution(tmp_path, fps=Fraction(30000, 1001)):
     path = tmp_path / "offset-clock.mov"
     _encode(path, _picture_values(0, 36), fps=str(fps), offset=4)
     snapshot = placed_snapshot()
@@ -421,6 +490,57 @@ def _fractional_execution(tmp_path):
         videoCodec="ffv1", audioCodec="pcm_s32le", conformance=True
     )
     return request
+
+
+def test_supplemental_timestamp_sampling_preserves_clock_and_microproof(tmp_path):
+    execution = _fractional_execution(tmp_path, Fraction(60))
+    execution["checkpoint"] = "pre-master"
+    trailer = tmp_path / "original.mov"
+    _encode(trailer, _picture_values(2), fps="25", offset=4)
+    sha256 = file_fingerprint(trailer)["sha256"]
+    execution["canonicalInputLock"]["source:trailer"] = sha256
+    operation = execution["videoGraph"]["operations"][0]
+    operation["inputs"].append("trailer")
+    operation["parameters"]["placements"].append(
+        {
+            "placementId": "trailer-sample",
+            "trackId": "trailers",
+            "sourceId": "trailer",
+            "mediaKind": "video",
+            "source": {
+                "locator": str(trailer),
+                "sha256": sha256,
+                "mediaClass": "source",
+                "ancestry": [],
+                "streamIndex": 0,
+            },
+            "sourceRange": {
+                "startTicks": 5,
+                "endTicks": 23,
+                "timebase": {"num": 1, "den": 60},
+            },
+            "outputRange": {"startFrame": 6, "endFrameExclusive": 24},
+            "zOrder": 1,
+            "enabled": True,
+            "pictureSampling": "timestamp-cfr",
+        }
+    )
+    full = tmp_path / "full.mkv"
+    proof_executor.execute_ffmpeg_proof(execution, full)
+    frame_values = _decoded(full)
+    trailer_frames = [2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 7, 7, 8, 8, 8, 9]
+    np.testing.assert_allclose(
+        frame_values[6:24], _picture_values(2)[trailer_frames], atol=1
+    )
+    np.testing.assert_allclose(frame_values[5], _picture_values(0, 36)[11], atol=1)
+    np.testing.assert_allclose(frame_values[24], _picture_values(0, 36)[30], atol=1)
+    execution["window"] = {"startFrame": 13, "endFrameExclusive": 25}
+    micro = tmp_path / "micro.mkv"
+    proof_executor.execute_ffmpeg_proof(execution, micro)
+    np.testing.assert_array_equal(_decoded(micro), frame_values[13:25])
+    execution["checkpoint"] = "cut-proof"
+    with pytest.raises(RuntimeError, match="supplemental post-cut"):
+        proof_executor.execute_ffmpeg_proof(execution, tmp_path / "cut.mkv")
 
 
 @pytest.mark.parametrize(
