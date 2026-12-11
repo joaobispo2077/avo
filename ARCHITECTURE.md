@@ -89,6 +89,26 @@ Microproofs count only emitted overlay inputs when routing the final audio,
 including windows where every overlay is inactive. Cut-proof still requires the
 exact source-only canonical reconstruction.
 
+The output contract for placed finishing proofs can declare bounded AAC mix gain
+and a peak ceiling. The shared encoder applies those settings to the PCM mix
+reconstructed for that proof, before its single AAC encode. A latency-compensated
+limiter preserves the program’s sample clock. Encoded true peak is verified after
+conversion because AAC can change the peak level. The same output contract can
+explicitly control AAC perceptual noise substitution during final encoding.
+
+The bounded picture renderer can forward a complete canvas from a verified
+opaque video placement directly to the continuous encoder. It advances covered
+source cursors on the same clock and keeps the compositor for partial coverage,
+alpha, transforms, fades, pixel-precision modes, and privacy masks.
+
+Placed 60 fps post-cut proofs can additionally use `pictureSampling: "timestamp-cfr"`
+on supplemental original video in `source-layout`. The compiler keeps this mode
+off imported placements, tracks, source identities and fingerprints. The renderer
+anchors the original decoded timestamps to its first video frame, samples the
+60 fps grid, then trims in program-clock ticks. Full and bounded renders thus use
+the same sampling phase. This leaves strict CMap clocks and signed source bytes
+intact and does not add trailer audio to the graph.
+
 Microproof and full proof use the same graph. Both preflight/render paths close
 a fresh fingerprint-verification batch before publishing evidence, including
 retained inactive originals. Ephemeral same-plan media owns a separate fingerprint
@@ -1040,11 +1060,16 @@ earlier proof. Float PCM preserves headroom until the single final audio encode.
 Independent finite picture/audio inputs reach EOF so a video frame-count stop
 cannot discard the last PCM packet of a microproof.
 
-Post-cut source gain controls live in optional Tracks
+Post-cut source gain and dialogue treatment controls live in optional Tracks
 `audioTracks.sourceMixAdjustments`, not a replacement CMap or duplicate audio
 layer. Each control binds an enabled imported placement, original fingerprint,
-stream and channel selection. The ProofPlan compiler applies its gain/ceiling
-deltas once to the existing source node; preflight checks the exact result.
+stream and channel selection. The ProofPlan compiler applies gain/ceiling
+deltas and validated dialogue policies once to the existing source node.
+An explicit dialogue-channel selection duplicates the bound original channel
+to the stereo output. Preflight checks the derived map against the approved
+CMap stream and the selected channel used by the denoise policy.
+Preflight checks the exact application. The placed PCM mixer runs the existing
+high-pass, compressor and latency-compensated limiter before output window trims.
 Cut proofs retain the original CMap mix. Legacy assembly rendering rejects these
 controls rather than silently ignoring them. Existing Tracks without controls
 are unchanged; schema, source-binding and compile/preflight tests cover this path.

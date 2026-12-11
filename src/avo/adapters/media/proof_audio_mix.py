@@ -15,7 +15,11 @@ from avo.adapters.media.audio_tracks import (
     AudioGraphError,
     compile_continuous_audio_graph,
 )
-from avo.audio_restoration import validate_dialogue_noise_policy
+from avo.audio_restoration import (
+    dialogue_treatment_filter,
+    validate_dialogue_noise_policy,
+    validate_dialogue_treatment_policy,
+)
 from avo.loudness_profiles import limiter_filter_for
 from avo.timeline.contracts import file_fingerprint, validate_document
 from avo.timeline.event_clock import sample_rate_boundary
@@ -220,21 +224,32 @@ def _effects(graph, lead_ids):
     return effects
 
 
-def _trim_noise_policy(params, node, effects):
-    if "dialogueTreatmentPolicy" in params:
-        raise AudioGraphError(
-            "Dialogue treatment cannot process music, SFX or ambience"
-        )
-    if "dialogueNoiseReductionPolicy" not in params:
+def _trim_dialogue_policies(params, node, effects):
+    has_treatment = "dialogueTreatmentPolicy" in params
+    has_noise = "dialogueNoiseReductionPolicy" in params
+    if not has_treatment and not has_noise:
         return
     source = params.get("source")
-    if node["kind"] != "source" or not isinstance(source, dict):
-        raise AudioGraphError("Noise reduction requires an identified dialogue source")
-    effects["noise"] = validate_dialogue_noise_policy(
-        params["dialogueNoiseReductionPolicy"],
-        source["streamIndex"],
-        node["channelMap"],
-    )
+    if (
+        node["kind"] != "source"
+        or not isinstance(source, dict)
+        or type(source.get("streamIndex")) is not int
+        or source["streamIndex"] < 0
+        or "generatedAudioRef" in params
+    ):
+        raise AudioGraphError(
+            "Dialogue processing requires an identified dialogue source"
+        )
+    if has_noise:
+        effects["noise"] = validate_dialogue_noise_policy(
+            params["dialogueNoiseReductionPolicy"],
+            source["streamIndex"],
+            node["channelMap"],
+        )
+    if has_treatment:
+        effects["treatment"] = validate_dialogue_treatment_policy(
+            params["dialogueTreatmentPolicy"]
+        )
 
 
 def _trim_fades(graph, effects, lead_ids):
@@ -258,7 +273,7 @@ def _trim_fades(graph, effects, lead_ids):
             raise AudioGraphError("Unsupported source trim parameters in audio mix")
         if node_id in lead_ids:
             continue
-        _trim_noise_policy(params, nodes[node_id], effects[node_id])
+        _trim_dialogue_policies(params, nodes[node_id], effects[node_id])
         fade = {key: params.get(key, 0) for key in ("fadeInSamples", "fadeOutSamples")}
         if not any(fade.values()):
             continue
@@ -436,6 +451,35 @@ def _gain_filter(gain):
     return result
 
 
+def _source_filters(source_label, node, effects, length):
+    a, b = _bounds(node["sourceRange"])
+    mapping = node["channelMap"]
+    if len(mapping) != 2:
+        raise AudioGraphError("Proof mix requires stereo target mapping")
+    chain = (
+        f"[{source_label}]atrim=start_sample={a}:end_sample={b},asetpts=PTS-STARTPTS"
+    )
+    chain += f",aresample=48000,pan=stereo|c0=c{mapping[0]}|c1=c{mapping[1]}"
+    if "noise" in effects:
+        from .proof_executor import _dialogue_noise_filter
+
+        # Source staging already maps the selected microphone to channel zero.
+        policy = {**effects["noise"], "channelIndex": 0}
+        chain += _dialogue_noise_filter(policy, node)
+    if "treatment" in effects:
+        chain += "," + dialogue_treatment_filter(effects["treatment"])
+    chain += _gain_filter(effects.get("gain"))
+    fade = effects.get("fade", {})
+    for key, direction in [("fadeInSamples", "in"), ("fadeOutSamples", "out")]:
+        count = fade.get(key, 0)
+        if type(count) is not int or not 0 <= count <= length:
+            raise AudioGraphError("Fades require bounded integer sample counts")
+        if count:
+            position = 0 if direction == "in" else length - count
+            chain += f",afade=t={direction}:ss={position}:ns={count}"
+    return chain
+
+
 def _node_chain(node_id, node, ordinal, labels, effects, first, last):
     start, end = _bounds(node["outputRange"])
     length = end - start
@@ -443,27 +487,7 @@ def _node_chain(node_id, node, ordinal, labels, effects, first, last):
     if node["kind"] == "silence":
         chain = "anullsrc=r=48000:cl=stereo," + f"atrim=end_sample={length}"
     else:
-        a, b = _bounds(node["sourceRange"])
-        mapping = node["channelMap"]
-        if len(mapping) != 2:
-            raise AudioGraphError("Proof mix requires stereo target mapping")
-        chain = f"[{labels[node_id]}]atrim=start_sample={a}:end_sample={b},asetpts=PTS-STARTPTS"
-        chain += f",aresample=48000,pan=stereo|c0=c{mapping[0]}|c1=c{mapping[1]}"
-        if "noise" in effects[node_id]:
-            from .proof_executor import _dialogue_noise_filter
-
-            # Source staging already maps the selected microphone to channel zero.
-            policy = {**effects[node_id]["noise"], "channelIndex": 0}
-            chain += _dialogue_noise_filter(policy, node)
-        chain += _gain_filter(effects[node_id].get("gain"))
-        fade = effects[node_id].get("fade", {})
-        for key, direction in [("fadeInSamples", "in"), ("fadeOutSamples", "out")]:
-            count = fade.get(key, 0)
-            if type(count) is not int or not 0 <= count <= length:
-                raise AudioGraphError("Fades require bounded integer sample counts")
-            if count:
-                position = 0 if direction == "in" else length - count
-                chain += f",afade=t={direction}:ss={position}:ns={count}"
+        chain = _source_filters(labels[node_id], node, effects[node_id], length)
     chain += (
         f",atrim=start_sample={max(0, first - start)}:end_sample={min(length, last - start)},"
         "asetpts=PTS-STARTPTS"

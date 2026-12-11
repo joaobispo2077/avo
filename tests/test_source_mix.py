@@ -11,6 +11,7 @@ from avo.timeline.source_mix import (
     apply_source_mix_adjustments,
     validate_source_mix_adjustments,
 )
+from tests.test_dialogue_treatment import policy as dialogue_treatment_policy
 
 
 def _time(ticks, source=None, *, den=48000):
@@ -125,6 +126,62 @@ def _apply(assembly, adjustments, *, graph=None, require_applied=False):
     )
 
 
+@pytest.mark.parametrize("channel", [0, 1])
+def test_center_selected_dialogue_channel_with_exact_noise_policy_and_base_clock(
+    assembly, channel
+):
+    snapshot, base = assembly
+    policy = {
+        "mode": "afftdn",
+        "role": "presenter-dialogue",
+        "strengthPercent": 25,
+        "streamIndex": 2,
+        "channelIndex": channel,
+        "approvedByUser": False,
+    }
+    adjustment = _adjustment(
+        snapshot,
+        gainDeltaDb=0,
+        dialogueSourceChannel=channel,
+        dialogueNoiseReductionPolicy=policy,
+    )
+    result = _apply(assembly, [adjustment])
+    assert result["nodes"][1] == {**base["nodes"][1], "channelMap": [channel, channel]}
+    assert result["nodes"][2:] == base["nodes"][2:]
+    assert snapshot["layout"]["placements"][0]["routing"]["audioSelection"][
+        "channels"
+    ] == [0, 1]
+    assert result["operations"][0] == {
+        **base["operations"][0],
+        "parameters": {
+            **base["operations"][0]["parameters"],
+            "dialogueNoiseReductionPolicy": policy,
+        },
+    }
+    assert _apply(assembly, [adjustment], graph=result, require_applied=True) == result
+    tampered = deepcopy(result)
+    tampered["nodes"][1]["channelMap"] = [1 - channel] * 2
+    with pytest.raises(SourceMixError, match="native node differs"):
+        _apply(assembly, [adjustment], graph=tampered, require_applied=True)
+    mismatched = deepcopy(adjustment)
+    mismatched["dialogueNoiseReductionPolicy"]["channelIndex"] = 1 - channel
+    with pytest.raises(SourceMixError, match="exact selected centered channel"):
+        _apply(assembly, [mismatched])
+
+
+@pytest.mark.parametrize(
+    "placement,channel", [("game-first", True), ("game-first", 2), ("microphone", 0)]
+)
+def test_centered_dialogue_adjustment_requires_a_selected_original_stereo_channel(
+    assembly, placement, channel
+):
+    with pytest.raises(SourceMixError, match="dialogueSourceChannel"):
+        _apply(
+            assembly,
+            [_adjustment(assembly[0], placement, dialogueSourceChannel=channel)],
+        )
+
+
 def test_missing_gain_is_added_to_exact_repeated_source_placement(assembly):
     snapshot, base = assembly
     adjustments = [_adjustment(snapshot)]
@@ -157,6 +214,25 @@ def test_existing_microphone_gain_and_ceiling_are_relative_to_base(assembly):
     )
     assert graph == expected
     assert _apply(assembly, [adjustment], graph=graph, require_applied=True) == expected
+
+
+def test_dialogue_treatment_binds_the_selected_original_stream(assembly):
+    snapshot, _ = assembly
+    policy = dialogue_treatment_policy()
+    adjustment = _adjustment(snapshot, "microphone", dialogueTreatmentPolicy=policy)
+    graph = _apply(assembly, [adjustment])
+    treated = [
+        op["parameters"]
+        for op in graph["operations"]
+        if op["kind"] == "trim" and "dialogueTreatmentPolicy" in op["parameters"]
+    ]
+    assert len(treated) == 1
+    assert treated[0]["nodeId"] == "audio-source-0002"
+    assert treated[0]["dialogueTreatmentPolicy"] == policy
+    assert _apply(assembly, [adjustment], graph=graph, require_applied=True) == graph
+    treated[0]["dialogueTreatmentPolicy"]["highpassHz"] = 100
+    with pytest.raises(SourceMixError, match="native operations differ"):
+        _apply(assembly, [adjustment], graph=graph, require_applied=True)
 
 
 def test_source_noise_policy_is_canonical_once_and_routing_bound(assembly):
@@ -575,11 +651,14 @@ def test_ceiling_outside_native_dsp_range_is_rejected(assembly, ceiling):
 
 
 @pytest.mark.parametrize("require_applied", [False, True])
+@pytest.mark.parametrize("centered", [False, True])
 def test_shadow_source_contribution_with_fresh_ids_is_rejected(
-    assembly, require_applied
+    assembly, require_applied, centered
 ):
     snapshot, base = assembly
     adjustment = _adjustment(snapshot)
+    if centered:
+        adjustment["dialogueSourceChannel"] = 1
     graph = _apply(assembly, [adjustment]) if require_applied else deepcopy(base)
     shadow = deepcopy(base["nodes"][1])
     shadow["nodeId"] = "fresh-shadow-source"

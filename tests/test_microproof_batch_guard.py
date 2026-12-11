@@ -10,6 +10,36 @@ from avo.timeline import materialize, proof_checkpoints
 from avo.timeline.contracts import ContractError, file_fingerprint
 
 
+@pytest.mark.parametrize("second_window_start,reusable", [(20, True), (30, False)])
+def test_two_window_cache_requires_overlap_with_one_original_video_placement(
+    second_window_start, reusable
+):
+    windows = [
+        {"startFrame": 0, "endFrameExclusive": 5},
+        {
+            "startFrame": second_window_start,
+            "endFrameExclusive": second_window_start + 5,
+        },
+    ]
+    placements = [
+        {
+            "sourceId": "one-original",
+            "mediaKind": "video",
+            "enabled": True,
+            "outputRange": {"startFrame": start, "endFrameExclusive": end},
+        }
+        for start, end in ((0, 30), (30, 60))
+    ]
+    plan = {
+        "videoGraph": {
+            "operations": [
+                {"kind": "source-layout", "parameters": {"placements": placements}}
+            ]
+        }
+    }
+    assert materialize._shared_video_stage(plan, windows) is reusable
+
+
 @pytest.mark.parametrize("change_source", [False, True])
 def test_batch_source_guard_precedes_gate_publication(
     tmp_path, monkeypatch, change_source

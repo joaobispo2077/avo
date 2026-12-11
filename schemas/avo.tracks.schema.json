@@ -903,9 +903,18 @@
           "minimum": -30,
           "maximum": 30
         },
+        "dialogueSourceChannel": {
+          "type": "integer",
+          "enum": [0, 1],
+          "description": "Original stereo channel duplicated into both post-cut program channels while channels continues to bind the approved CMap selection."
+        },
         "dialogueNoiseReductionPolicy": {
           "type": "object",
           "description": "Existing source-scoped presenter-dialogue afftdn policy; validated against this exact stream and centered channel selection."
+        },
+        "dialogueTreatmentPolicy": {
+          "type": "object",
+          "description": "Existing bounded and creator-authorized clarity-v1 EQ and dynamics policy for this exact original dialogue placement."
         }
       }
     }
