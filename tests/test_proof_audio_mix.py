@@ -9,6 +9,7 @@ from avo.adapters.media.proof_audio_mix import (
     render_proof_audio_mix,
     validate_proof_audio_mix,
 )
+from tests.test_dialogue_treatment import policy as dialogue_treatment_policy
 
 
 def pcm(path, values):
@@ -113,6 +114,30 @@ def test_noise_reduction_rejects_stereo_routing(tmp_path):
         validate_proof_audio_mix(
             g, source_resolver=lambda n, p: (tmp_path / "source.wav", 0)
         )
+
+
+def test_native_placed_dialogue_treatment_filters_original_audio(tmp_path):
+    seconds = np.arange(48000) / 48000
+    voice = 5000 * (
+        np.sin(2 * np.pi * 20 * seconds) + np.sin(2 * np.pi * 1000 * seconds)
+    )
+    source = pcm(tmp_path / "voice.wav", np.column_stack((voice, voice)))
+    g = noise_graph(source, mapping=[0, 1])
+    trim = g["operations"][0]["parameters"]
+    trim.pop("dialogueNoiseReductionPolicy")
+    treatment = dialogue_treatment_policy()
+    treatment["compression"]["ratio"] = 1
+    trim["dialogueTreatmentPolicy"] = treatment
+    output = tmp_path / "treated.wav"
+    render_proof_audio_mix(g, output, source_resolver=lambda n, p: (source, 0))
+    rendered = read(output)
+    assert rendered.shape == (48000, 2)
+    spectrum = np.abs(np.fft.rfft(rendered[:, 0]))
+    assert spectrum[1000] > 1000
+    assert spectrum[20] < spectrum[1000] / 10
+    g["nodes"][0]["kind"] = "music"
+    with pytest.raises(ValueError, match="identified dialogue"):
+        validate_proof_audio_mix(g, source_resolver=lambda n, p: (source, 0))
 
 
 def test_noise_reduction_keeps_selected_channel_and_final_transient(tmp_path):

@@ -1,10 +1,13 @@
-"""Bind relative source gain changes to exact canonical placed audio nodes."""
+"""Bind gain, dialogue routing and treatment to exact canonical placed audio."""
 
 import re
 from copy import deepcopy
 from math import isfinite
 
-from avo.audio_restoration import validate_dialogue_noise_policy
+from avo.audio_restoration import (
+    validate_dialogue_noise_policy,
+    validate_dialogue_treatment_policy,
+)
 
 from .contracts import ContractError, canonical_json_bytes
 from .import_layout import audio_sample_ranges
@@ -22,6 +25,8 @@ _REQUIRED = {
     "channels",
     "gainDeltaDb",
 }
+_TRIM_POLICIES = {"dialogueNoiseReductionPolicy", "dialogueTreatmentPolicy"}
+_OPTIONAL = _TRIM_POLICIES | {"peakCeilingDeltaDb", "dialogueSourceChannel"}
 
 
 def _require(condition, message):
@@ -62,9 +67,7 @@ def _index(records, key):
 def _adjustment_shape(item):
     _require(isinstance(item, dict), "source mix adjustment must be an object")
     _require(
-        _REQUIRED
-        <= item.keys()
-        <= _REQUIRED | {"peakCeilingDeltaDb", "dialogueNoiseReductionPolicy"},
+        _REQUIRED <= item.keys() <= _REQUIRED | _OPTIONAL,
         "source mix adjustment fields differ",
     )
     for key in ("placementId", "sourceId"):
@@ -191,6 +194,27 @@ def _gain_parameters(parameters, adjustment):
     return result
 
 
+def _canonical_channel_map(selection):
+    channels = selection["channels"]
+    return [channels[0]] * 2 if selection["outputLayout"] == "dual-mono" else channels
+
+
+def _dialogue_channel_map(selection, adjustment):
+    if "dialogueSourceChannel" not in adjustment:
+        return _canonical_channel_map(selection)
+    channel = adjustment["dialogueSourceChannel"]
+    _require(
+        type(channel) is int and channel in (0, 1),
+        "dialogueSourceChannel must be integer 0 or 1",
+    )
+    _require(
+        selection["sourceLayout"] == selection["outputLayout"] == "stereo"
+        and _same(selection["channels"], [0, 1]),
+        "dialogueSourceChannel requires the original CMap stereo channel pair",
+    )
+    return [channel, channel]
+
+
 def validate_source_mix_adjustments(cmap_snapshot, adjustments):
     """Validate exact enabled placement identities; return detached declarations."""
     _require(isinstance(adjustments, list), "source mix adjustments must be an array")
@@ -202,16 +226,17 @@ def validate_source_mix_adjustments(cmap_snapshot, adjustments):
                 adjustment["placementId"] not in seen, "duplicate source mix placement"
             )
             seen.add(adjustment["placementId"])
-            item, _ = _canonical_target(cmap_snapshot, adjustment)
+            item, selection = _canonical_target(cmap_snapshot, adjustment)
+            mapping = _dialogue_channel_map(selection, adjustment)
             if "dialogueNoiseReductionPolicy" in adjustment:
-                selection = item["routing"]["audioSelection"]
-                mapping = selection["channels"]
-                if selection["outputLayout"] == "dual-mono":
-                    mapping = [mapping[0], mapping[0]]
                 validate_dialogue_noise_policy(
                     adjustment["dialogueNoiseReductionPolicy"],
                     selection["streamIndex"],
                     mapping,
+                )
+            if "dialogueTreatmentPolicy" in adjustment:
+                validate_dialogue_treatment_policy(
+                    adjustment["dialogueTreatmentPolicy"]
                 )
             parameters = {"gainDb": item.get("gainDb", 0)}
             if "audioPeakCeilingDbfs" in item:
@@ -255,11 +280,6 @@ def _node_operations(graph, node_id):
 
 def _matches(node, trim, item, selection, adjustment):
     source_range, output_range = audio_sample_ranges(item)
-    mapping = (
-        [selection["channels"][0]] * 2
-        if selection["outputLayout"] == "dual-mono"
-        else selection["channels"]
-    )
     identity = {
         "kind": "source",
         "sourceRange": source_range,
@@ -268,7 +288,7 @@ def _matches(node, trim, item, selection, adjustment):
         "targetSampleRate": 48000,
         "sourceLayout": selection["sourceLayout"],
         "targetLayout": "stereo",
-        "channelMap": mapping,
+        "channelMap": _canonical_channel_map(selection),
     }
     params = trim["parameters"]
     source = params.get("source") or {}
@@ -370,17 +390,20 @@ def _contribution_identity(node, trim):
     }
 
 
-def _unique_actual_contribution(graph, nodes, node, base_operations):
+def _unique_actual_contribution(graph, nodes, node, routed_node, base_operations):
     trim = next(op for op in base_operations if op["kind"] == "trim")
-    expected = _contribution_identity(node, trim)
+    expected = tuple(
+        _contribution_identity(value, trim) for value in (node, routed_node)
+    )
     matches = []
     for operation in graph["operations"]:
         if operation["kind"] != "trim":
             continue
         candidate = nodes.get(operation["parameters"].get("nodeId"))
-        if candidate is not None and _same(
-            _contribution_identity(candidate, operation), expected
-        ):
+        if candidate is None:
+            continue
+        actual = _contribution_identity(candidate, operation)
+        if any(_same(actual, value) for value in expected):
             matches.append(candidate["nodeId"])
     _require(
         matches == [node["nodeId"]],
@@ -388,36 +411,39 @@ def _unique_actual_contribution(graph, nodes, node, base_operations):
     )
 
 
-def _expected_noise_operations(base_operations, policy):
-    result = deepcopy(base_operations)
-    if policy is not None:
-        trim = next(op for op in result if op["kind"] == "trim")
-        trim["parameters"]["dialogueNoiseReductionPolicy"] = policy
-    return result
+def _install_trim_policies(operations, policies):
+    if policies:
+        trim = next(op for op in operations if op["kind"] == "trim")
+        trim["parameters"].update(deepcopy(policies))
 
 
 def _check_actual(
     graph,
     nodes,
     node,
+    routed_node,
     base_operations,
     base_gain,
     expected,
     require_applied,
-    noise_policy=None,
+    policies,
 ):
     node_id = node["nodeId"]
+    expected_node = node
+    required_gain = base_gain
+    expected_operations = deepcopy(base_operations)
+    if require_applied:
+        _install_trim_policies(expected_operations, policies)
+        expected_node = routed_node
+        required_gain = expected
     _require(
-        _same(nodes.get(node_id), node),
-        "actual source mix native node differs from BASE",
+        _same(nodes.get(node_id), expected_node),
+        "actual source mix native node differs from the exact BASE or approved routing",
     )
-    _unique_actual_contribution(graph, nodes, node, base_operations)
+    _unique_actual_contribution(graph, nodes, node, routed_node, base_operations)
     operations = _node_operations(graph, node_id)
     gains = [op for op in operations if op["kind"] == "gain"]
     _require(len(gains) <= 1, "duplicate actual gain for source mix target")
-    expected_operations = _expected_noise_operations(
-        base_operations, noise_policy if require_applied else None
-    )
     _require(
         _same(
             [op for op in operations if op["kind"] != "gain"],
@@ -425,9 +451,8 @@ def _check_actual(
         ),
         "actual source mix trim/resample/native operations differ from BASE",
     )
-    required = expected if require_applied else base_gain
     _require(
-        _same(gains, [required] if required else []),
+        _same(gains, [required_gain] if required_gain else []),
         "actual source mix gain differs from expected BASE/application",
     )
 
@@ -453,10 +478,17 @@ def _install_gain(graph, node, base_gain, expected):
     graph["operations"].insert(index + 1, expected)
 
 
+def _routed_node(node, adjustment):
+    channel = adjustment.get("dialogueSourceChannel")
+    if channel is None:
+        return node
+    return {**node, "channelMap": [channel, channel]}
+
+
 def apply_source_mix_adjustments(
     cmap_snapshot, base_audio_graph, audio_graph, adjustments, *, require_applied=False
 ):
-    """Apply BASE-relative gains once, or verify their exact already-applied form."""
+    """Apply source mix changes once, or verify their exact application."""
     adjustments = validate_source_mix_adjustments(cmap_snapshot, adjustments)
     result = deepcopy(audio_graph)
     if not adjustments:
@@ -472,26 +504,22 @@ def apply_source_mix_adjustments(
             node["nodeId"] not in seen, "source mix placements overlap on one BASE node"
         )
         seen.add(node["nodeId"])
+        routed = _routed_node(node, adjustment)
         expected = _expected_gain(node, gain, adjustment)
+        policies = {key: adjustment[key] for key in _TRIM_POLICIES if key in adjustment}
         _check_actual(
             result,
             actual_nodes,
             node,
+            routed,
             operations,
             gain,
             expected,
             require_applied,
-            adjustment.get("dialogueNoiseReductionPolicy"),
+            policies,
         )
         if not require_applied:
+            actual_nodes[node["nodeId"]]["channelMap"] = deepcopy(routed["channelMap"])
             _install_gain(result, node, gain, expected)
-            if "dialogueNoiseReductionPolicy" in adjustment:
-                trim = next(
-                    op
-                    for op in _node_operations(result, node["nodeId"])
-                    if op["kind"] == "trim"
-                )
-                trim["parameters"]["dialogueNoiseReductionPolicy"] = deepcopy(
-                    adjustment["dialogueNoiseReductionPolicy"]
-                )
+            _install_trim_policies(_node_operations(result, node["nodeId"]), policies)
     return result
