@@ -8,6 +8,15 @@ install_ffmpeg() {
     -o Acquire::https::Timeout=15
     -o Acquire::http::No-Cache=true
   )
+  local ubuntu_sources="${AVO_CI_UBUNTU_APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
+  if [[ -f "$ubuntu_sources" ]]; then
+    # FFmpeg comes from Ubuntu. Unrelated runner feeds can fail independently.
+    apt_options+=(
+      -o "Dir::Etc::sourcelist=$ubuntu_sources"
+      -o Dir::Etc::sourceparts=-
+      -o APT::Get::List-Cleanup=0
+    )
+  fi
   sudo timeout --kill-after=30s 2m apt-get "${apt_options[@]}" update --error-on=any &&
     sudo timeout --kill-after=30s 8m apt-get "${apt_options[@]}" install -y --no-install-recommends "$@" ffmpeg
 }

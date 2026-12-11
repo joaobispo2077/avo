@@ -73,6 +73,9 @@
           "type": "string",
           "minLength": 1
         },
+        "audioMastering": {
+          "$ref": "#/$defs/audioMastering"
+        },
         "expectedPrimingSamples": {
           "type": "integer",
           "minimum": 0
@@ -296,7 +299,8 @@
     "frameRate": { "type": "object", "additionalProperties": false, "required": ["num", "den"], "properties": { "num": { "type": "integer", "minimum": 1 }, "den": { "type": "integer", "minimum": 1 } } },
     "frameRange": { "type": "object", "additionalProperties": false, "required": ["startFrame", "endFrameExclusive"], "properties": { "startFrame": { "type": "integer", "minimum": 0 }, "endFrameExclusive": { "type": "integer", "minimum": 1 } } },
     "sampleRange": { "type": "object", "additionalProperties": false, "required": ["startSample", "endSampleExclusive"], "properties": { "startSample": { "type": "integer", "minimum": 0 }, "endSampleExclusive": { "type": "integer", "minimum": 1 } } },
-    "output": { "type": "object", "additionalProperties": false, "required": ["path", "width", "height", "frameRate", "audioSampleRate", "channelLayout", "videoCodec", "audioCodec"], "properties": { "path": { "type": "string", "minLength": 1 }, "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 }, "frameRate": { "$ref": "#/$defs/frameRate" }, "audioSampleRate": { "type": "integer", "minimum": 1 }, "channelLayout": { "type": "string", "minLength": 1 }, "videoCodec": { "type": "string", "minLength": 1 }, "audioCodec": { "type": "string", "minLength": 1 }, "expectedPrimingSamples": { "type": "integer", "minimum": 0 }, "expectedTailSamples": { "type": "integer", "minimum": 0 } } },
+    "audioMastering": { "type": "object", "additionalProperties": false, "required": ["gainDb", "peakCeilingDbfs"], "properties": { "gainDb": { "type": "number", "minimum": -12, "maximum": 12 }, "peakCeilingDbfs": { "type": "number", "minimum": -12, "maximum": -1 }, "perceptualNoiseSubstitution": { "type": "boolean" } } },
+    "output": { "type": "object", "additionalProperties": false, "required": ["path", "width", "height", "frameRate", "audioSampleRate", "channelLayout", "videoCodec", "audioCodec"], "properties": { "path": { "type": "string", "minLength": 1 }, "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 }, "frameRate": { "$ref": "#/$defs/frameRate" }, "audioSampleRate": { "type": "integer", "minimum": 1 }, "channelLayout": { "type": "string", "minLength": 1 }, "videoCodec": { "type": "string", "minLength": 1 }, "audioCodec": { "type": "string", "minLength": 1 }, "audioMastering": { "$ref": "#/$defs/audioMastering" }, "expectedPrimingSamples": { "type": "integer", "minimum": 0 }, "expectedTailSamples": { "type": "integer", "minimum": 0 } } },
     "implementationRef": { "type": "object", "additionalProperties": false, "required": ["implementationId", "kind", "adapterId", "version", "sha256"], "properties": { "implementationId": { "$ref": "#/$defs/stableId" }, "kind": { "enum": ["built-in", "provider-component", "project-component", "custom-project"] }, "adapterId": { "type": "string", "minLength": 1 }, "version": { "type": "string", "minLength": 1 }, "sha256": { "$ref": "#/$defs/sha256" }, "componentInstanceId": { "$ref": "#/$defs/stableId" }, "generatedAssetId": { "$ref": "#/$defs/stableId" } } },
     "capabilityResolution": { "type": "object", "additionalProperties": false, "required": ["operationId", "capability", "implementationId", "status"], "properties": { "operationId": { "$ref": "#/$defs/stableId" }, "capability": { "type": "string", "minLength": 1 }, "implementationId": { "$ref": "#/$defs/stableId" }, "status": { "enum": ["resolved", "unsupported", "blocked"] } } },
     "operation": {

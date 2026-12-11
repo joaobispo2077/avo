@@ -171,6 +171,22 @@ def _render(job):
     )
 
 
+@pytest.mark.parametrize(
+    "blocker", ["alpha", "transform", "fade", "privacy", "precision"]
+)
+def test_opaque_chunk_qualification_defers_to_full_compositor(job, blocker):
+    source = job.source
+    source["sourcePixelsOpaque"] = blocker != "alpha"
+    if blocker == "transform":
+        source["item"]["pictureTransform"] = {"x": 0}
+    if blocker == "fade":
+        source["item"]["pictureFade"] = {"inFrames": 2}
+    masks = {"regions": []} if blocker == "privacy" else None
+    if blocker == "precision":
+        job.spec["pixelFormat"] = "gbrp16le"
+    assert proof_bounded._opaque_chunk_source([source], job.spec, 0, 3, masks) is None
+
+
 def _diagnostics(job):
     folders = list(job.output.parent.glob("proof-bounded-log-*"))
     assert len(folders) == 1

@@ -1,3 +1,18 @@
+# [1.27.0](https://github.com/joaobispo2077/avo/compare/v1.26.0...v1.27.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** align filelock with develop ([ac5e6ca](https://github.com/joaobispo2077/avo/commit/ac5e6ca5a0a0ec0728be0c1648dfd3532df7eafc))
+* **ci:** isolate FFmpeg package sources ([428cbfd](https://github.com/joaobispo2077/avo/commit/428cbfd7db262b4fc484746c67e0923a73eb4383))
+
+
+### Features
+
+* **audio:** add placed proof mastering ([aad224e](https://github.com/joaobispo2077/avo/commit/aad224e4293133bb762bc2b46775cbe7d7b98585))
+* **proof:** improve placed picture rendering ([fc3a65f](https://github.com/joaobispo2077/avo/commit/fc3a65f0ded8e6337aa947fa71ec6a622686128e))
+* **audio:** repair imported dialogue channels ([d72e3d0](https://github.com/joaobispo2077/avo/commit/d72e3d0fd7a80eab3e363ccec97eb65532a311a0))
+
 # [1.26.0](https://github.com/joaobispo2077/avo/compare/v1.25.0...v1.26.0) (2026-12-10)
 
 

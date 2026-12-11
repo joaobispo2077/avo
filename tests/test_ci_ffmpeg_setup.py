@@ -27,6 +27,10 @@ done
 if [[ "$AVO_TEST_APT_FAILURE" == always ]]; then
   exit 100
 fi
+if [[ "$AVO_TEST_APT_FAILURE" == third-party && "$*" != *Dir::Etc::sourceparts=-* ]]; then
+  printf '%s\n' 'Third-party package repository returned 403 Forbidden' >&2
+  exit 100
+fi
 if [[ "$operation" == install && "$AVO_TEST_APT_FAILURE" == interrupted ]]; then
   if [[ ! -f "{work / "interrupted"}" ]]; then
     touch "{work / "interrupted"}"
@@ -78,6 +82,7 @@ esac
             env={
                 **os.environ,
                 "PATH": f"{work}:{os.environ['PATH']}",
+                "AVO_CI_UBUNTU_APT_SOURCES": str(work / "ubuntu.sources"),
                 "AVO_TEST_APT_FAILURE": failure,
             },
             check=False,
@@ -102,6 +107,28 @@ esac
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(attempts, ["update", "install"])
             self.assertEqual(mirrors.read_text(encoding="utf-8"), original)
+            calls = (work / "calls").read_text(encoding="utf-8")
+            self.assertNotIn("Dir::Etc::sourcelist=", calls)
+
+    def test_ubuntu_sources_isolates_apt_from_failing_third_party_repositories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            sources = work / "ubuntu.sources"
+            sources.write_text(
+                "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\n"
+                "Suites: noble\nComponents: main universe\n",
+                encoding="utf-8",
+            )
+
+            result, attempts = self._run_installer(work, work / "absent", "third-party")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(attempts, ["update", "install"])
+            calls = (work / "calls").read_text(encoding="utf-8").splitlines()
+            for call in calls:
+                self.assertIn(f"Dir::Etc::sourcelist={sources}", call)
+                self.assertIn("Dir::Etc::sourceparts=-", call)
+                self.assertIn("APT::Get::List-Cleanup=0", call)
 
     def test_failed_update_retries_with_main_https_mirror_and_preserves_other_sources(
         self,

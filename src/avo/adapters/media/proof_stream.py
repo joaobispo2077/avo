@@ -189,6 +189,18 @@ def _write_all(stream, data):
         remaining = remaining[count:]
 
 
+def transfer_frames(stream, destination, *, bytes_per_frame, frame_count, verify_eof):
+    """Advance a decoder, optionally piping its exact raw frames to the encoder."""
+    _integer(bytes_per_frame, "frame size", 1)
+    _integer(frame_count, "frame count", 1)
+    for _ in range(frame_count):
+        frame = read_exact(stream, bytes_per_frame)
+        if destination is not None:
+            _write_all(destination, frame)
+    if verify_eof and stream.read(1) != b"":
+        raise StreamError("native decoder produced unexpected extra frame bytes")
+
+
 def pump_file(path, stream, *, block_size=1024**2):
     """Feed a raw chunk without closing the persistent final encoder input."""
     _integer(block_size, "pump block size", 1)
