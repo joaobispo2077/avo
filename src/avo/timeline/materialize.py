@@ -1364,6 +1364,25 @@ def _save_microproof_batch(workspace, request_scope, pending):
             checkpoint.save(result)
 
 
+def _shared_video_stage(plan, windows):
+    if len(windows) != 2:
+        return len(windows) > 2
+    for operation in plan.get("videoGraph", {}).get("operations", []):
+        if operation.get("kind") != "source-layout":
+            continue
+        for item in operation["parameters"]["placements"]:
+            if item["mediaKind"] != "video" or not item["enabled"]:
+                continue
+            region = item["outputRange"]
+            if all(
+                region["startFrame"] < window["endFrameExclusive"]
+                and region["endFrameExclusive"] > window["startFrame"]
+                for window in windows
+            ):
+                return True
+    return False
+
+
 def _render_required_microproofs(
     port, plan, windows, directory, compiler, media_inputs, request_scope, workspace
 ):
@@ -1374,11 +1393,12 @@ def _render_required_microproofs(
 
     preflight, results, runtime_hash = None, [], None
     batch_count = 0
+    reuse_video_stages = _shared_video_stage(plan, windows)
     while preflight is None or len(results) < len(windows):
         batch_count += 1
         pending = []
         with ExitStack() as claims:
-            with proof_validation_batch(reuse_video_stages=len(windows) > 1):
+            with proof_validation_batch(reuse_video_stages=reuse_video_stages):
                 # A completed checkpoint is safe only when this same group passes
                 # the existing fresh source and generated-dependency closing checks.
                 current = compiler.require_preflight(

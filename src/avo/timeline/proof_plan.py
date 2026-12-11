@@ -22,6 +22,16 @@ from .iterations import IterationLedgerService
 from .store import StoreError, write_immutable_json
 
 
+def _timestamp_picture_placements(graph):
+    return [
+        item
+        for operation in graph.get("operations", [])
+        if operation.get("kind") == "source-layout"
+        for item in operation.get("parameters", {}).get("placements", [])
+        if isinstance(item, dict) and item.get("pictureSampling") == "timestamp-cfr"
+    ]
+
+
 def _preview_declaration(request):
     return {
         key: deepcopy(request[key])
@@ -110,6 +120,7 @@ class ProofPlanCompiler:
             return {}
         revision = store.revision(index["headRevisionId"])
         snapshot = revision["snapshot"]
+        self._require_supplemental_picture_clock(request, snapshot)
         if snapshot.get("sourceAssemblyPolicy") != "preserve-import":
             return {}
         from .resolve_export import require_renderable_import
@@ -135,6 +146,49 @@ class ProofPlanCompiler:
             "importOriginRef": deepcopy(snapshot["originRef"]),
             "importOutput": deepcopy(snapshot["importOutput"]),
         }
+
+    @staticmethod
+    def _require_supplemental_picture_clock(request, snapshot):
+        sampled = _timestamp_picture_placements(request.get("videoGraph", {}))
+        if not sampled:
+            return
+        output_rate = request["output"]["frameRate"]
+        checkpoint = request.get("checkpoint", "pre-master")
+        requirements = (
+            checkpoint in {"motion-proof", "pre-master", "deliver"},
+            snapshot.get("sourceAssemblyPolicy") == "preserve-import",
+            snapshot.get("layoutMode") == "placed",
+            Fraction(output_rate["num"], output_rate["den"]) == 60,
+        )
+        if not all(requirements):
+            raise ProofPlanError(
+                "PROOF_SUPPLEMENTAL_PICTURE_CLOCK_UNSUPPORTED",
+                "Timestamp sampling requires supplemental post-cut 60 fps video",
+                "Keep the original cut clock and add the new video on a supplemental layer",
+            )
+        layout = snapshot["layout"]
+        imported_tracks = {item["trackId"] for item in layout["tracks"]}
+        imported_placements = {item["placementId"] for item in layout["placements"]}
+        imported_sources = {item["sourceId"] for item in snapshot["sources"]}
+        imported_hashes = {
+            item["fingerprint"]["sha256"] for item in snapshot["sources"]
+        }
+        for item in sampled:
+            conflicts = (
+                item.get("mediaKind") != "video",
+                "pictureEndGapFrames" in item,
+                item.get("placementId") in imported_placements,
+                item.get("trackId") in imported_tracks,
+                item.get("sourceId") in imported_sources,
+                item.get("source", {}).get("sha256") in imported_hashes,
+            )
+            if any(conflicts):
+                raise ProofPlanError(
+                    "PROOF_SUPPLEMENTAL_PICTURE_CLOCK_UNSUPPORTED",
+                    "Timestamp sampling cannot change a bound original cut placement or clock",
+                    "Keep the original cut clock and use a separate fingerprinted video source on a supplemental layer",
+                    entity_ref=item.get("placementId"),
+                )
 
     def _verify_import_sources(self, revision):
         from .import_evidence import verify_import_origin
