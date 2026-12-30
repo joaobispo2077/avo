@@ -19,6 +19,7 @@ from .review import (
     candidate_identity,
     classify_findings,
     evaluate_gate,
+    is_editorial_transcript_gap,
     review_contract_hash,
     write_review_package,
 )
@@ -496,12 +497,15 @@ def _resolved_review_state(
     automated = _automated_review_status(evidence)
     if automated in {"fail", "blocked", "needs-human-judgment"}:
         return automated
-    if checkpoint == "cut-proof" and any(
+    state = classify_findings(findings)
+    if checkpoint != "cut-proof" or state != "fixing":
+        return state
+    if all(map(is_editorial_transcript_gap, findings)) and any(
         item["kind"] == "transcript-analysis" and item["status"] == "fail"
         for item in evidence
     ):
         return "fail"
-    return classify_findings(findings)
+    return state
 
 
 def _resolved_review_contract_hash(

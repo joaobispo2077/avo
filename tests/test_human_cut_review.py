@@ -185,3 +185,27 @@ def test_cut_transcript_gap_stays_failed_and_protected_speech_cannot_be_waived()
     finding.update(code="protected-speech-regression", classification="meaning")
     with pytest.raises(ValueError, match="editorial"):
         _require_human_cut_review(payload)
+
+
+@pytest.mark.parametrize(
+    ("other", "expected"),
+    [
+        (
+            {"classification": "factual", "id": "missing-term-Ana"},
+            "needs-human-judgment",
+        ),
+        (
+            {"classification": "meaning", "code": "protected-speech-regression"},
+            "needs-human-judgment",
+        ),
+        ({"classification": "tool-error"}, "blocked"),
+        ({"classification": "cut-edge", "requiresHuman": True}, "needs-human-judgment"),
+    ],
+)
+def test_transcript_gap_preserves_other_review_blockers(other, expected):
+    gap = {"id": "transcript-gap-0.500", "classification": "cut-edge"}
+    findings = [gap, other]
+    evidence = [{"kind": "transcript-analysis", "status": "fail", "findings": findings}]
+    assert (
+        _resolved_review_state(evidence, findings, checkpoint="cut-proof") == expected
+    )

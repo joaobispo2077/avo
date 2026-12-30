@@ -14,7 +14,12 @@ from .contracts import (
     validate_document,
 )
 from .lifecycle import PipelineRunStore, PipelineState, TransitionFacts
-from .review import GateError, evaluate_gate, validate_evidence_integrity
+from .review import (
+    GateError,
+    evaluate_gate,
+    is_editorial_transcript_gap,
+    validate_evidence_integrity,
+)
 from .store import now_iso, write_immutable_json
 from .workspace import TimelineWorkspace
 
@@ -351,11 +356,7 @@ def _editorial_cut_finding(kind, finding):
     if not isinstance(finding, dict) or not str(finding.get("message") or "").strip():
         return False
     if kind == "transcript-analysis":
-        return (
-            finding.get("classification") == "cut-edge"
-            and str(finding.get("id", "")).startswith("transcript-gap-")
-            and not finding.get("code")
-        )
+        return is_editorial_transcript_gap(finding)
     categories = {"editorial", "pacing", "continuity"}
     return all(
         (
@@ -504,13 +505,18 @@ def require_candidate_review(
         raise ValueError(str(error)) from error
     _require_complete_automated_review(review)
     for evidence in review["evidence"]:
-        artifacts = list(evidence.get("artifacts") or [])
-        vision = evidence.get("visionCoverageManifest")
-        if vision:
-            artifacts.append(vision["artifact"])
-        for artifact in artifacts:
-            if file_fingerprint(Path(artifact["path"]))["sha256"] != artifact["sha256"]:
-                raise ValueError("candidate review artifact changed")
+        _require_evidence_artifacts(evidence)
+
+
+def _require_evidence_artifacts(evidence):
+    artifacts = list(evidence.get("artifacts") or [])
+    vision = evidence.get("visionCoverageManifest")
+    if vision:
+        artifacts.append(vision["artifact"])
+    for artifact in artifacts:
+        path = Path(artifact["path"])
+        if not path.is_file() or file_fingerprint(path)["sha256"] != artifact["sha256"]:
+            raise ValueError("candidate review artifact changed")
 
 
 def _native_candidate_materialization(workspace, review, materialization):
@@ -811,7 +817,9 @@ def _require_candidate_transcript(transcript, candidate_sha256):
         raise ValueError("candidate approval transcript belongs to another candidate")
 
 
-def _reviewed_cut_transcript(workspace, review):
+def _verify_cut_artifacts(workspace, review):
+    """Check the Watch files and return the exact transcript for the snapshot."""
+    _require_evidence_artifacts(_automated_watch_evidence(review))
     analysis = next(
         item for item in review["evidence"] if item["kind"] == "transcript-analysis"
     )
@@ -847,7 +855,7 @@ def _require_human_cut_snapshot(
 ):
     if not snapshot or not snapshot["transcript"] or not snapshot["review"]:
         raise ValueError("human acceptance requires a reviewed snapshot")
-    transcript = _reviewed_cut_transcript(workspace, review)
+    transcript = _verify_cut_artifacts(workspace, review)
     if transcript["sha256"] != snapshot["transcript"]["sha256"]:
         raise ValueError("human acceptance transcript differs from review")
     regression = require_candidate_regression(
@@ -1475,7 +1483,7 @@ class ApprovalService:
         ):
             raise ValueError("human cut review differs from the active candidate")
         _require_cut_proof_integrity(review, digest)
-        transcript = _reviewed_cut_transcript(self.workspace, review)
+        transcript = _verify_cut_artifacts(self.workspace, review)
         regression = require_candidate_regression(
             self.workspace,
             snapshot,

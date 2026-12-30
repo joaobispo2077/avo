@@ -57,7 +57,16 @@ def _fixture_watch(self, candidate, **request):
             }
         ],
     )
-    result["visionCoverageManifest"]["aggregateStatus"] = "fail"
+    coverage = candidate.with_suffix(".coverage.json")
+    coverage.write_bytes(b'{"status":"fail"}')
+    result["visionCoverageManifest"].update(
+        aggregateStatus="fail",
+        artifact={
+            "path": str(coverage),
+            "sha256": file_fingerprint(coverage)["sha256"],
+            "kind": "fixture-coverage",
+        },
+    )
     result["coverage"].update(
         requestedFrames=[0, 12, 24, 36, 48, 71],
         decodedFrames=[0, 12, 24, 36, 48, 71],
@@ -103,25 +112,35 @@ def _review_cut(workspace, revision, record, regression, monkeypatch, capsys):
     }
     path = workspace.review_dir / "creator-acceptance.json"
     path.write_text(json.dumps(acceptance), encoding="utf-8")
-    status = cli.main(
-        [
-            "review",
-            "decide",
-            "--decision",
-            "approved",
-            "--revision-id",
-            revision["revisionId"],
-            "--review",
-            result["reviewPath"],
-            "--actor",
-            "creator",
-            "--reason",
-            acceptance["reason"],
-            "--human-acceptance",
-            str(path),
-            *common,
-        ]
+    decision_args = [
+        "review",
+        "decide",
+        "--decision",
+        "approved",
+        "--revision-id",
+        revision["revisionId"],
+        "--review",
+        result["reviewPath"],
+        "--actor",
+        "creator",
+        "--reason",
+        acceptance["reason"],
+        "--human-acceptance",
+        str(path),
+        *common,
+    ]
+    coverage = Path(record["output"]["locator"]).with_suffix(".coverage.json")
+    original = coverage.read_bytes()
+    coverage.write_bytes(b'{"status":"pass"}')
+    assert cli.main(decision_args) != 0
+    assert "candidate review artifact changed" in capsys.readouterr().err
+    assert (
+        TimelinePipeline(workspace).active_candidate_snapshot()["state"]
+        == "needs-human"
     )
+    assert workspace.store("cmap").effective_approval() is None
+    coverage.write_bytes(original)
+    status = cli.main(decision_args)
     output = capsys.readouterr()
     assert status == 0, output
     assert (

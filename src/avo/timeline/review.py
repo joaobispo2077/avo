@@ -758,6 +758,16 @@ def approval_is_current(
     )
 
 
+def is_editorial_transcript_gap(finding: dict[str, Any]) -> bool:
+    return (
+        finding.get("classification") == "cut-edge"
+        and str(finding.get("id", "")).startswith("transcript-gap-")
+        and not finding.get("code")
+        and finding.get("requiresHuman", False) is False
+        and finding.get("status") != "needs-human"
+    )
+
+
 def classify_findings(findings: list[dict[str, Any]]) -> str:
     if any(
         finding.get("requiresHuman") is True or finding.get("status") == "needs-human"
