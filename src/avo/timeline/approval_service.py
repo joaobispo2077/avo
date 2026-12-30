@@ -220,14 +220,14 @@ def _require_native_proof_gate(workspace, materialization, plan):
         _MICROPROOF_RESUME_SCHEMA,
         _load_microproof_gate,
         _require_current_microproof_gate,
-        canonical_proof_media_inputs,
         default_proof_readiness,
     )
+    from .proof_inputs import review_proof_media_inputs
     from .proof_plan import ProofPlanCompiler
 
     preflight = ProofPlanCompiler(workspace).require_preflight(
         plan,
-        media_inputs=canonical_proof_media_inputs(workspace, plan),
+        media_inputs=review_proof_media_inputs(workspace, plan),
         tool_readiness=default_proof_readiness(plan, workspace=workspace),
     )
     if preflight["reportHash"] != materialization.get("preflightHash"):
@@ -314,18 +314,20 @@ def _automated_watch_evidence(review: dict[str, Any]) -> dict[str, Any]:
     return watch
 
 
-def _require_open_automated_status(watch: dict[str, Any]) -> None:
+def _require_open_automated_status(watch: dict[str, Any], *, human_cut=False) -> None:
     manifest = watch.get("visionCoverageManifest")
     if not isinstance(manifest, dict):
         raise ValueError("approval requires a structured vision coverage manifest")
-    status = str(manifest.get("aggregateStatus") or "blocked")
-    if status not in {"pass", "needs-human-judgment"}:
+    status = manifest.get("aggregateStatus", "blocked")
+    if status not in {"pass", "needs-human-judgment"} and not (
+        human_cut and status == watch.get("status") == "fail"
+    ):
         raise ValueError(
             "human approval is closed while automated review is blocked or failed"
         )
-    contract_hash = str(manifest.get("reviewContractHash") or "")
-    if contract_hash != str(
-        (watch.get("policy") or {}).get("reviewContractHash") or ""
+    contract_hash = manifest.get("reviewContractHash")
+    if not contract_hash or contract_hash != (watch.get("policy") or {}).get(
+        "reviewContractHash"
     ):
         raise ValueError("automated review contract is stale or inconsistent")
 
@@ -343,6 +345,111 @@ def _require_complete_frame_coverage(watch: dict[str, Any]) -> None:
         or coverage.get("coverageHoles")
     ):
         raise ValueError("automated visual review coverage is incomplete")
+
+
+def _editorial_cut_finding(kind, finding):
+    if not isinstance(finding, dict) or not str(finding.get("message") or "").strip():
+        return False
+    if kind == "transcript-analysis":
+        return (
+            finding.get("classification") == "cut-edge"
+            and str(finding.get("id", "")).startswith("transcript-gap-")
+            and not finding.get("code")
+        )
+    categories = {"editorial", "pacing", "continuity"}
+    return all(
+        (
+            kind == "watch",
+            finding.get("category") in categories,
+            finding.get("classification", "editorial") in categories,
+            finding.get("severity") in {"warning", "blocking"},
+            finding.get("status") in {"open", "corroborated"},
+            finding.get("requiresHuman", False) is False,
+            not finding.get("evidenceKind"),
+            not finding.get("code"),
+        )
+    )
+
+
+def _cut_failure_references(evidence):
+    failed = []
+    for item in evidence:
+        if item["status"] == "pass":
+            if item.get("findings"):
+                raise ValueError("passing cut evidence contains unresolved findings")
+            continue
+        if not all(
+            (
+                item["kind"] in {"watch", "transcript-analysis"},
+                item["status"] == "fail",
+                item.get("findings"),
+            )
+        ):
+            raise ValueError("cannot accept incomplete or technical failures")
+        for finding in item["findings"]:
+            if not _editorial_cut_finding(item["kind"], finding):
+                raise ValueError("only editorial cut findings can be accepted")
+            reference = {"kind": item["kind"], "findingHash": content_hash(finding)}
+            if reference in failed:
+                raise ValueError("ambiguous duplicate cut finding")
+            failed.append(reference)
+    if not failed:
+        raise ValueError("no editorial failure to accept")
+    return failed
+
+
+def _require_human_cut_review(review):
+    """Only completed editorial findings may be accepted by the creator."""
+    evidence = review["evidence"]
+    required = {"lineage", "sync", "technical-qc", "transcript-analysis", "watch"}
+    if (
+        review["checkpoint"] != "cut-proof"
+        or review["state"] != "fail"
+        or review.get("unresolvedRisks")
+        or len(evidence) != len(required)
+        or {item["kind"] for item in evidence} != required
+    ):
+        raise ValueError("human cut decision requires one complete cut review")
+    failed = _cut_failure_references(evidence)
+    watch = _automated_watch_evidence(review)
+    _require_open_automated_status(watch, human_cut=True)
+    _require_complete_frame_coverage(watch)
+    if (watch.get("reviewContext") or {}).get("contradictions"):
+        raise ValueError("contradictory Watch findings require a new review")
+    if watch["visionCoverageManifest"]["aggregateStatus"] != watch["status"]:
+        raise ValueError("Watch outcome differs from the completed review")
+    return failed
+
+
+def _require_accepted_cut_findings(acceptance, expected):
+    accepted = acceptance.get("acceptedFindings")
+    if not (
+        isinstance(accepted, list)
+        and len(accepted) == len(expected)
+        and all(item in accepted for item in expected)
+    ):
+        raise ValueError("human acceptance must name every exact editorial finding")
+
+
+def _human_cut_scope(workspace, path, review, revision_id, actor, reason):
+    findings = _require_human_cut_review(review)
+    acceptance, ref = _human_document(workspace, path)
+    _require_accepted_cut_findings(acceptance, findings)
+    if not all(
+        (
+            acceptance.get("decision") == "accept-cut-findings",
+            acceptance.get("actor") == {"type": "user", "id": actor},
+            acceptance.get("candidateSha256") == review["candidate"]["sha256"],
+            acceptance.get("reviewHash") == content_hash(review),
+            acceptance.get("revisionId") == revision_id,
+            acceptance.get("reason") == reason and reason.strip(),
+        )
+    ):
+        raise ValueError("human acceptance differs from exact cut review")
+    return "human-cut-findings-" + ref["sha256"], {
+        "source": ref,
+        "acceptance": acceptance,
+    }
 
 
 def _require_complete_automated_review(review: dict[str, Any]) -> None:
@@ -704,6 +811,52 @@ def _require_candidate_transcript(transcript, candidate_sha256):
         raise ValueError("candidate approval transcript belongs to another candidate")
 
 
+def _reviewed_cut_transcript(workspace, review):
+    analysis = next(
+        item for item in review["evidence"] if item["kind"] == "transcript-analysis"
+    )
+    artifacts = analysis.get("artifacts") or []
+    if len(artifacts) != 1:
+        raise ValueError("human cut review requires one exact candidate transcript")
+    artifact = artifacts[0]
+    reference = _human_artifact(workspace, artifact["path"])
+    if reference["sha256"] != artifact["sha256"]:
+        raise ValueError("human cut review transcript changed")
+    _require_candidate_transcript(reference, review["candidate"]["sha256"])
+    return reference
+
+
+def _require_cut_snapshot_bindings(snapshot, materialization, review):
+    if snapshot is None:
+        return
+    if snapshot["materialization"]["sha256"] != materialization.get(
+        "materializationHash"
+    ):
+        raise ValueError("approval materialization differs from active snapshot")
+    proof_plan_hash = materialization.get("proofPlanHash")
+    if proof_plan_hash and snapshot["proofPlan"]["sha256"] != proof_plan_hash:
+        raise ValueError("approval proof plan differs from active snapshot")
+    if snapshot["review"] is not None and snapshot["review"]["sha256"] != content_hash(
+        review
+    ):
+        raise ValueError("approval review differs from active snapshot")
+
+
+def _require_human_cut_snapshot(
+    workspace, snapshot, review, regression_path, materialization
+):
+    if not snapshot or not snapshot["transcript"] or not snapshot["review"]:
+        raise ValueError("human acceptance requires a reviewed snapshot")
+    transcript = _reviewed_cut_transcript(workspace, review)
+    if transcript["sha256"] != snapshot["transcript"]["sha256"]:
+        raise ValueError("human acceptance transcript differs from review")
+    regression = require_candidate_regression(
+        workspace, snapshot, review, regression_path, materialization=materialization
+    )
+    if (snapshot["regressionResult"] or {}).get("sha256") != content_hash(regression):
+        raise ValueError("human acceptance regression differs from snapshot")
+
+
 def _decision_materialization_lock(workspace, materialization, revision, dependencies):
     lock = materialization.get("canonicalInputLock") or {}
     if materialization.get("kind") == "proof-plan":
@@ -832,20 +985,48 @@ def _require_human_materialization(
     ):
         raise ValueError("human-final requires every current canonical head")
     output = materialization.get("output") or {}
+    if any(output.get(key) != fingerprint[key] for key in ("sha256", "sizeBytes")):
+        raise ValueError("human-final candidate bytes differ from materialization")
+    if materialization.get("kind") == "proof-plan":
+        _require_human_proof_binding(workspace, materialization, dependencies)
+        return
     expected = {
         "materialization": _human_assembly_hash(materialization),
         "assembly-output": fingerprint["sha256"],
         "picture-lineage": materialization.get("pictureLineageHash"),
         "delivery-fidelity-policy": materialization.get("deliveryFidelityPolicyHash"),
     }
-    if any(output.get(key) != fingerprint[key] for key in ("sha256", "sizeBytes")):
-        raise ValueError("human-final candidate bytes differ from materialization")
     if Path(output.get("locator", "")).resolve() != candidate.resolve():
         raise ValueError("human-final candidate locator differs from materialization")
     if any(dependencies.get(key) != value for key, value in expected.items()):
         raise ValueError("human-final assembly dependencies differ")
     require_current_candidate_dependencies(workspace, materialization, dependencies)
     _require_human_lineage(materialization, candidate, fingerprint)
+
+
+def _require_human_proof_binding(workspace, materialization, dependencies):
+    if (
+        materialization.get("checkpoint") != "deliver"
+        or materialization.get("renderProfile") != "master"
+    ):
+        raise ValueError("human-final requires a dedicated full raw master render")
+    if native_proof_dependencies(materialization) != dependencies:
+        raise ValueError("human-final native proof dependencies differ")
+    require_current_candidate_dependencies(workspace, materialization, dependencies)
+
+
+def _require_human_master(workspace, disposition, materialization, candidate):
+    from .master_render import require_master_render
+
+    require_master_render(workspace, materialization, candidate)
+    if materialization.get("kind") != "proof-plan":
+        return
+    directory = (workspace.timeline_dir / "materializations" / "proof-plan").resolve()
+    expected = (directory / f"{materialization['materializationId']}.json").resolve()
+    path = Path(disposition["materialization"]["path"])
+    if expected.parent != directory or path.resolve() != expected:
+        raise ValueError("human-final needs the immutable native proof materialization")
+    require_native_proof_materialization(workspace, materialization, candidate)
 
 
 def _require_human_report_artifacts(workspace, report, dependencies, candidate_sha):
@@ -962,6 +1143,7 @@ def require_human_final_disposition(
         materialization,
         dependencies,
     )
+    _require_human_master(workspace, disposition, materialization, candidate)
     return disposition
 
 
@@ -1070,6 +1252,7 @@ class ApprovalService:
         _require_human_final_bindings(
             self.workspace, body, candidate, actual, materialization, dependencies
         )
+        _require_human_master(self.workspace, body, materialization, candidate)
         body["approvalId"] = f"human-final-{content_hash(body)[:12]}"
         path = self.workspace.timeline_dir / "approvals" / f"{body['approvalId']}.json"
         if path.exists():
@@ -1271,6 +1454,75 @@ class ApprovalService:
             expected_active_snapshot_hash=snapshot["snapshotHash"],
         )
 
+    def record_human_cut_review(
+        self, snapshot, review_path, materialization, regression_path
+    ):
+        """Bind the failed review to the active candidate without granting approval."""
+        from .pipeline import TimelinePipeline
+
+        if snapshot is None or snapshot["state"] not in {"rendered", "reviewing"}:
+            raise ValueError("human cut review requires an active rendered candidate")
+        review, _ = _human_document(self.workspace, review_path)
+        validate_document(review, "avo.review-evidence.schema.json")
+        findings = _require_human_cut_review(review)
+        candidate = review["candidate"]
+        digest = candidate["sha256"]
+        if (
+            snapshot["candidate"]["sha256"] != digest
+            or snapshot["candidate"]["sizeBytes"] != candidate["byteSize"]
+            or snapshot["materialization"]["sha256"]
+            != materialization["materializationHash"]
+        ):
+            raise ValueError("human cut review differs from the active candidate")
+        _require_cut_proof_integrity(review, digest)
+        transcript = _reviewed_cut_transcript(self.workspace, review)
+        regression = require_candidate_regression(
+            self.workspace,
+            snapshot,
+            review,
+            regression_path,
+            materialization=materialization,
+        )
+        pipeline = TimelinePipeline(self.workspace)
+        bindings = {
+            "candidate": snapshot["candidate"],
+            "iteration_id": snapshot["iterationId"],
+            "proof_plan": snapshot["proofPlan"],
+            "materialization": {
+                **snapshot["materialization"],
+                "candidateSha256": digest,
+            },
+            "transcript": {"fingerprint": transcript, "sourceSha256": digest},
+        }
+        if snapshot["state"] == "rendered":
+            snapshot = pipeline.record_candidate_snapshot(
+                state="reviewing",
+                expected_active_snapshot_hash=snapshot["snapshotHash"],
+                **bindings,
+            )
+        review_hash = content_hash(review)
+        reviewed = pipeline.record_candidate_snapshot(
+            state="needs-human",
+            expected_active_snapshot_hash=snapshot["snapshotHash"],
+            review={
+                "artifactId": "cut-proof-review",
+                "sha256": review_hash,
+                "candidateSha256": digest,
+                "proofPlanSha256": snapshot["proofPlan"]["sha256"],
+            },
+            regression_result={
+                "artifactId": "regression-result",
+                "sha256": content_hash(regression),
+                "candidateSha256": digest,
+            },
+            **bindings,
+        )
+        return {
+            "reviewHash": review_hash,
+            "eligibleFindings": findings,
+            "snapshotHash": reviewed["snapshotHash"],
+        }
+
     def decide(
         self,
         *,
@@ -1281,6 +1533,8 @@ class ApprovalService:
         actor: str,
         reason: str,
         scope: str = "exact-cut-proof",
+        human_acceptance: Path | None = None,
+        regression_path: Path | None = None,
     ) -> dict[str, Any]:
         review = self._load(review_path)
         validate_document(review, "avo.review-evidence.schema.json")
@@ -1290,12 +1544,18 @@ class ApprovalService:
             raise ValueError("CMap decision requires the current head revision")
         if review["checkpoint"] != "cut-proof":
             raise ValueError("CMap decision requires a cut-proof review")
-        if decision == "approved" and review["state"] not in {
+        if human_acceptance is not None:
+            if decision != "approved" or materialization.get("kind") != "proof-plan":
+                raise ValueError("human acceptance requires a native cut approval")
+            scope, receipt = _human_cut_scope(
+                self.workspace, human_acceptance, review, revision_id, actor, reason
+            )
+        elif decision == "approved" and review["state"] not in {
             "ai-passed",
             "needs-human-judgment",
         }:
             raise ValueError("CMap approval requires current review evidence")
-        if decision == "approved":
+        elif decision == "approved":
             _require_complete_automated_review(review)
         lock = _decision_materialization_lock(
             self.workspace,
@@ -1311,22 +1571,7 @@ class ApprovalService:
         active_snapshot = self._require_candidate_snapshot(
             candidate_hash, review["candidate"].get("byteSize")
         )
-        if active_snapshot is not None:
-            materialization_hash = str(materialization.get("materializationHash") or "")
-            if active_snapshot["materialization"]["sha256"] != materialization_hash:
-                raise ValueError(
-                    "approval materialization differs from active snapshot"
-                )
-            proof_plan_hash = str(materialization.get("proofPlanHash") or "")
-            if (
-                proof_plan_hash
-                and active_snapshot["proofPlan"]["sha256"] != proof_plan_hash
-            ):
-                raise ValueError("approval proof plan differs from active snapshot")
-            if active_snapshot["review"] is not None and active_snapshot["review"][
-                "sha256"
-            ] != content_hash(review):
-                raise ValueError("approval review differs from active snapshot")
+        _require_cut_snapshot_bindings(active_snapshot, materialization, review)
         dependencies = review["candidate"]["dependencies"]
         if dependencies.get("cmap") != revision["contentHash"]:
             raise ValueError("review is bound to another CMap revision")
@@ -1337,6 +1582,14 @@ class ApprovalService:
         if review["dependencyLockSha256"] != dependency_lock_hash(dependencies):
             raise ValueError("review dependency lock is invalid")
         _require_cut_proof_integrity(review, candidate_hash)
+        if human_acceptance is not None:
+            _require_human_cut_snapshot(
+                self.workspace,
+                active_snapshot,
+                review,
+                regression_path,
+                materialization,
+            )
         regression_result = next(
             (
                 evidence.get("regressionResult")
@@ -1362,6 +1615,11 @@ class ApprovalService:
             and expected_materialization_hash != content_hash(body)
         ):
             raise ValueError("cut materialization record hash mismatch")
+        if human_acceptance is not None:
+            _require_human_artifact(self.workspace, receipt["source"])
+            write_immutable_json(
+                self.workspace.timeline_dir / "approvals" / f"{scope}.json", receipt
+            )
         event = self.store.record_decision(
             decision=decision,
             revision_id=revision_id,

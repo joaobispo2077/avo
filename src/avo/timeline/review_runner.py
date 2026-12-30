@@ -91,7 +91,11 @@ def _covered_window_count(coverage, required_windows):
     required = _ranges_in_seconds(required_windows, frame_rate)
     return sum(
         any(
-            span["start"] <= window["start"] < window["end"] <= span["end"]
+            # Frame division and accumulated seconds can differ by roundoff.
+            span["start"] - 1e-9
+            <= window["start"]
+            < window["end"]
+            <= span["end"] + 1e-9
             for span in observed
         )
         for window in required
@@ -487,11 +491,16 @@ def _automated_review_status(evidence: list[dict[str, Any]]) -> str | None:
 
 
 def _resolved_review_state(
-    evidence: list[dict[str, Any]], findings: list[dict[str, Any]]
+    evidence: list[dict[str, Any]], findings: list[dict[str, Any]], *, checkpoint=None
 ) -> str:
     automated = _automated_review_status(evidence)
     if automated in {"fail", "blocked", "needs-human-judgment"}:
         return automated
+    if checkpoint == "cut-proof" and any(
+        item["kind"] == "transcript-analysis" and item["status"] == "fail"
+        for item in evidence
+    ):
+        return "fail"
     return classify_findings(findings)
 
 
@@ -1395,7 +1404,7 @@ class ReviewRunner:
                     blocker=str(error),
                 )
             last_identity, last_evidence, last_findings = identity, evidence, findings
-            state = _resolved_review_state(evidence, findings)
+            state = _resolved_review_state(evidence, findings, checkpoint=checkpoint)
             terminal = self._terminal_result(
                 checkpoint=checkpoint,
                 state=state,
