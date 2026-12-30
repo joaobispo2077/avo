@@ -19,7 +19,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from avo import avo_state
-from avo.master_artifacts import resolve_final_masters
+from avo.master_artifacts import resolve_adjacent_master_sidecars, resolve_final_masters
 from avo.session import diff_inventories as _session_diff_inventories
 from avo.session import scan_inventory as _session_scan_inventory
 from avo.telemetry import dir_size
@@ -529,6 +529,7 @@ def _preserved_from_metadata(
 
     reconstruction.extend(preserved_shorts_paths(raw_dir))
     reconstruction.extend(_retained_paths(raw_dir, project_path=project_path))
+    reconstruction.extend(resolve_adjacent_master_sidecars(raw_dir, master_basename))
     return PreservedSetResult(
         raw_sources=_resolve_raw_sources(raw_dir),
         initial_transcript=_resolve_initial_transcript(

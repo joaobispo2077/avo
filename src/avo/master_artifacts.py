@@ -7,6 +7,8 @@ import os
 import re
 from pathlib import Path, PureWindowsPath
 
+_MASTER_SIDECAR_SUFFIXES = (".delivery.json", ".srt")
+
 
 class MasterArtifactError(RuntimeError):
     """A final-export reference is unsafe, inconsistent, or ambiguous."""
@@ -175,9 +177,28 @@ def resolve_final_masters(raw_dir: Path, master_basename: str) -> list[Path]:
     _validate_basename(master_basename)
     raw_dir = raw_dir.resolve()
     masters_dir = raw_dir / "edit" / "masters"
+    sidecars = {
+        os.path.normcase(master_basename + suffix)
+        for suffix in _MASTER_SIDECAR_SUFFIXES
+    }
     legacy = sorted(
         _project_file(raw_dir, path)
         for path in masters_dir.glob(f"{master_basename}.*")
-        if path.is_file() and not path.is_symlink()
+        if path.is_file()
+        and not path.is_symlink()
+        and os.path.normcase(path.name) not in sidecars
     )
     return legacy or _referenced_masters(raw_dir, master_basename)
+
+
+def resolve_adjacent_master_sidecars(raw_dir: Path, master_basename: str) -> list[Path]:
+    """Retain the master receipt and captions placed next to an export."""
+    _validate_basename(master_basename)
+    raw_dir = raw_dir.resolve()
+    masters_dir = raw_dir / "edit" / "masters"
+    return [
+        _project_file(raw_dir, path)
+        for suffix in _MASTER_SIDECAR_SUFFIXES
+        for path in masters_dir.glob(f"{master_basename}{suffix}")
+        if path.is_file() and not path.is_symlink()
+    ]
