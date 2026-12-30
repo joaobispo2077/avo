@@ -105,6 +105,46 @@ def test_human_final_adoption_is_idempotent(human_adoption):
     assert data.service.manifest_path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("checkpoint", "profile"),
+    [("pre-master", "master"), ("cut-proof", "master"), ("deliver", "preview")],
+)
+def test_neither_delivery_route_promotes_a_proof(human_adoption, checkpoint, profile):
+    data = human_adoption
+    materialization = data.kwargs["materialization"]
+    materialization.update(
+        kind="proof-plan",
+        checkpoint=checkpoint,
+        renderProfile=profile,
+        proofPlanId="proof-plan-fixture",
+        preflightHash="a" * 64,
+        microproofGateHash="b" * 64,
+    )
+    materialization["materializationHash"] = content_hash(
+        {
+            key: value
+            for key, value in materialization.items()
+            if key != "materializationHash"
+        }
+    )
+    data.kwargs["materialization_path"].write_text(
+        json.dumps(materialization), encoding="utf-8"
+    )
+    with pytest.raises(DeliveryError, match="full raw"):
+        data.service.adopt_existing(**data.kwargs)
+    with pytest.raises(DeliveryError, match="full raw"):
+        data.service.prepare(
+            candidate=data.master,
+            master=data.master,
+            dependencies={},
+            materialization=materialization,
+            materialization_path=data.kwargs["materialization_path"],
+            review_runner=None,
+        )
+    assert not data.service.manifest_path.exists()
+    assert not data.calls
+
+
 @pytest.mark.parametrize("damage", ["master", "transcript", "head", "materialization"])
 def test_human_final_cannot_override_integrity_failures(human_adoption, damage):
     data = human_adoption

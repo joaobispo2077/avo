@@ -249,6 +249,31 @@
         "materializationHash": { "$ref": "#/$defs/sha256" }
       }
     },
+    "masterDimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "masterRender": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["basis", "width", "height", "sourceDimensions"],
+      "properties": {
+        "basis": { "const": "full-raw" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "sourceDimensions": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/masterDimensions" }
+        },
+        "resolutionReason": { "type": "string", "minLength": 1 }
+      }
+    },
     "assembly": {
       "type": "object",
       "additionalProperties": false,
@@ -289,6 +314,7 @@
         "regressionContractHash": { "$ref": "#/$defs/sha256" },
         "deliveryFidelityPolicy": { "$ref": "#/$defs/policy" },
         "deliveryFidelityPolicyHash": { "$ref": "#/$defs/sha256" },
+        "masterRender": { "$ref": "#/$defs/masterRender" },
         "output": { "$ref": "#/$defs/fingerprint" },
         "producer": {
           "type": "object",

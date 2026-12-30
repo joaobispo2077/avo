@@ -19,6 +19,7 @@ from .review import (
     candidate_identity,
     classify_findings,
     evaluate_gate,
+    is_editorial_transcript_gap,
     review_contract_hash,
     write_review_package,
 )
@@ -91,7 +92,11 @@ def _covered_window_count(coverage, required_windows):
     required = _ranges_in_seconds(required_windows, frame_rate)
     return sum(
         any(
-            span["start"] <= window["start"] < window["end"] <= span["end"]
+            # Frame division and accumulated seconds can differ by roundoff.
+            span["start"] - 1e-9
+            <= window["start"]
+            < window["end"]
+            <= span["end"] + 1e-9
             for span in observed
         )
         for window in required
@@ -487,12 +492,20 @@ def _automated_review_status(evidence: list[dict[str, Any]]) -> str | None:
 
 
 def _resolved_review_state(
-    evidence: list[dict[str, Any]], findings: list[dict[str, Any]]
+    evidence: list[dict[str, Any]], findings: list[dict[str, Any]], *, checkpoint=None
 ) -> str:
     automated = _automated_review_status(evidence)
     if automated in {"fail", "blocked", "needs-human-judgment"}:
         return automated
-    return classify_findings(findings)
+    state = classify_findings(findings)
+    if checkpoint != "cut-proof" or state != "fixing":
+        return state
+    if all(map(is_editorial_transcript_gap, findings)) and any(
+        item["kind"] == "transcript-analysis" and item["status"] == "fail"
+        for item in evidence
+    ):
+        return "fail"
+    return state
 
 
 def _resolved_review_contract_hash(
@@ -1395,7 +1408,7 @@ class ReviewRunner:
                     blocker=str(error),
                 )
             last_identity, last_evidence, last_findings = identity, evidence, findings
-            state = _resolved_review_state(evidence, findings)
+            state = _resolved_review_state(evidence, findings, checkpoint=checkpoint)
             terminal = self._terminal_result(
                 checkpoint=checkpoint,
                 state=state,

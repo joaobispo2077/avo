@@ -6,7 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from avo.master_artifacts import MasterArtifactError, resolve_final_masters
+from avo.master_artifacts import (
+    MasterArtifactError,
+    resolve_adjacent_master_sidecars,
+    resolve_final_masters,
+)
 
 STEM = "demo-master-v001"
 SHA = "a" * 64
@@ -73,8 +77,12 @@ def test_legacy_glob_matches_remain_supported(tmp_path: Path):
     paths = [masters / f"{STEM}.{suffix}" for suffix in ("mp4", "mov", "mp4.bak")]
     for path in paths:
         path.write_bytes(b"legacy")
+    sidecars = [masters / f"{STEM}.{suffix}" for suffix in ("delivery.json", "srt")]
+    for path in sidecars:
+        path.write_bytes(b"metadata")
     (masters / f"{STEM}.folder").mkdir()
     assert resolve_final_masters(raw, STEM) == sorted(paths)
+    assert resolve_adjacent_master_sidecars(raw, STEM) == sidecars
 
 
 @pytest.mark.skipif(os.name != "nt", reason="legacy Windows glob is case-insensitive")

@@ -9,6 +9,12 @@ from typing import Any
 from avo.proof_composition import create_sync_materializer, create_timeline_render_port
 
 
+def probe_display_dimensions(path, stream_index=None):
+    from avo.proof_composition import probe_display_dimensions as measure
+
+    return measure(path, stream_index)
+
+
 def _stat_identity(path: Path) -> dict[str, int]:
     stat = Path(path).stat()
     return {
@@ -497,11 +503,13 @@ def _assembly_media_inputs(
                 "nodeId": f"source-{source.get('sourceId', '')}",
                 "kind": "source",
                 "role": "base",
-                "mediaClass": (
+                "mediaClass": source.get("mediaClass")
+                or (
                     "camera-original"
                     if source.get("kind") == "raw"
                     else str(source.get("kind") or "source")
                 ),
+                "ancestry": source.get("ancestry") or [],
                 "locator": str(
                     source.get("locator") or fingerprint.get("locator") or ""
                 ),
@@ -522,10 +530,37 @@ def _assembly_media_inputs(
     return contributors, originals
 
 
+def _require_master_assembly_inputs(workspace, contributors, admission):
+    from .contracts import file_fingerprint
+
+    for item in contributors:
+        if not item["locator"] or not item.get("sha256"):
+            raise ValueError(
+                f"Master requires a fingerprinted source: {item['nodeId']}"
+            )
+        path = _proof_source_path(workspace.raw_dir, item["locator"])
+        if file_fingerprint(path)["sha256"] != item["sha256"]:
+            raise ValueError(f"Master source changed: {item['nodeId']} at {path}")
+        item["locator"] = str(path)
+        if item.get("ancestry") or item.get("mediaClass") in {
+            "unknown",
+            "unverified",
+        }:
+            raise ValueError(
+                f"Master source ancestry is unverified: {item['nodeId']} at {path}"
+            )
+        if item["kind"] == "generated" and admission is None:
+            raise ValueError(
+                f"Master requires generated asset admission: {item['nodeId']} at {path}"
+            )
+
+
 def _preflight_assembly_media(
     workspace: Any,
     revisions: dict[str, dict[str, Any]],
     admission: dict[str, Any] | None,
+    *,
+    master: bool = False,
 ) -> None:
     from .media_admission import (
         require_media_admission,
@@ -535,6 +570,8 @@ def _preflight_assembly_media(
 
     contributors, cmap_originals = _assembly_media_inputs(revisions)
     configured = admission or {}
+    if master:
+        _require_master_assembly_inputs(workspace, contributors, admission)
     known_outputs = [
         *(
             inventory_historical_output_fingerprints(
@@ -624,7 +661,8 @@ def materialize_assembly(
             "Source-mix adjustments require the canonical ProofPlan renderer; "
             "the legacy assembly renderer cannot apply them"
         )
-    _preflight_assembly_media(workspace, revisions, media_admission)
+    master = render_profile in {"master", "delivery"}
+    _preflight_assembly_media(workspace, revisions, media_admission, master=master)
     policy_hash = _validated_policy_hash(render_contract, delivery_fidelity_policy)
     projection_path, projection = write_assembly_projection(workspace)
     projection_hash = str(projection["projectionHash"])
@@ -647,13 +685,19 @@ def materialize_assembly(
         render_contract_hash=contract_hash,
         policy_hash=policy_hash,
     )
-    reusable = _reusable_assembly_materialization(
-        directory,
-        reuse_key=reuse_key,
-        output_path=output_path,
-    )
-    if reusable is not None:
-        return reusable
+    master_record = {}
+    if master:
+        master_record = _master_render_binding(
+            workspace, output_path, revisions=revisions, contract=render_contract
+        )
+    else:
+        reusable = _reusable_assembly_materialization(
+            directory,
+            reuse_key=reuse_key,
+            output_path=output_path,
+        )
+        if reusable is not None:
+            return reusable
 
     rendered, actual_output = _render_assembly_output(
         render_port=render_port or create_timeline_render_port(),
@@ -698,12 +742,14 @@ def materialize_assembly(
         output=actual_output,
         producer=rendered.get("producer"),
     )
+    invariant.update(master_record)
     record = _persist_assembly_record(target, invariant, clock=now_iso)
-    _remember_reusable_assembly(
-        directory,
-        reuse_key=reuse_key,
-        record_path=target,
-    )
+    if not master:
+        _remember_reusable_assembly(
+            directory,
+            reuse_key=reuse_key,
+            record_path=target,
+        )
     return record
 
 
@@ -1623,10 +1669,32 @@ def _matches_encoded_window(result, window, directory, plan, index, *, resumable
         return False
 
 
-def _require_encoded_windows(workspace, plan, gate):
+def _encoded_window_directory(workspace, plan, gate):
     directory = (
         Path(workspace.timeline_dir).resolve() / "microproofs" / plan["proofPlanId"]
     )
+    # A separate cut can retain the original run's immutable microproofs.
+    policy = (getattr(workspace, "project", {}) or {}).get("timeline") or {}
+    if policy.get("reuseOriginalMicroproofs") is True:
+        original = (
+            Path(workspace.raw_dir).resolve()
+            / "edit"
+            / "timeline"
+            / "microproofs"
+            / plan["proofPlanId"]
+        )
+        if original != directory and gate.get("results"):
+            locator = Path(gate["results"][0]["output"]["locator"])
+            if locator.parent == original and original.resolve() == original:
+                source = original / f"gate-{gate['gateHash'][:12]}.json"
+                if _load_microproof_gate(source) != gate:
+                    raise ValueError("original microproof gate differs from cut")
+                directory = original
+    return directory
+
+
+def _require_encoded_windows(workspace, plan, gate):
+    directory = _encoded_window_directory(workspace, plan, gate)
     for index, (window, result) in enumerate(
         zip(gate["requiredWindows"], gate["results"], strict=True), 1
     ):
@@ -1749,6 +1817,20 @@ def initial_cut_retry_scope(workspace, plan, materialization_ref):
     return scope
 
 
+def _master_render_binding(workspace, output_path, **inputs):
+    from .master_render import master_render_record
+
+    if output_path.exists() or output_path.is_symlink():
+        raise ValueError(
+            f"Full master render requires a fresh output path: {output_path}"
+        )
+    return {
+        "masterRender": master_render_record(
+            workspace, output_path=output_path, **inputs
+        )
+    }
+
+
 def _render_full_proof_candidate(port, plan, gate, attempt, scope):
     output = proof_candidate_output_path(plan, attempt)
     if attempt is not None:
@@ -1806,6 +1888,10 @@ def materialize_proof_plan(
             workspace=workspace,
             render_port=port,
         )
+        master_record = {}
+        if plan.get("checkpoint") == "deliver":
+            output_path = proof_candidate_output_path(plan, retry_attempt_id)
+            master_record = _master_render_binding(workspace, output_path, plan=plan)
         rendered = _render_full_proof_candidate(
             port, plan, gate, retry_attempt_id, retry_request_scope
         )
@@ -1827,6 +1913,7 @@ def materialize_proof_plan(
         "createdAt": now_iso(),
         "materializationHash": "",
     }
+    record.update(master_record)
     if retry_attempt_id is not None:
         record["retryAttemptId"] = retry_attempt_id
     if "soundMixReview" in rendered:

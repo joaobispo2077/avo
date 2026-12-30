@@ -16,6 +16,8 @@ _HISTORICAL_OUTPUT_DIRECTORIES = {
     "proofs": "proof",
     "preview": "preview",
     "previews": "preview",
+    "pre-master": "proof",
+    "review": "proof",
     "proxy": "proxy",
     "proxies": "proxy",
     "masters": "master",
@@ -67,6 +69,24 @@ def _historical_record_paths(timeline_dir):
     return sorted(paths)
 
 
+def _proof_plan_record_extensions(record):
+    if "soundMixReview" in record and not isinstance(record["soundMixReview"], dict):
+        raise ValueError("invalid native proof sound review")
+    if "retryAttemptId" in record and (
+        record["checkpoint"] != "cut-proof"
+        or not isinstance(record["retryAttemptId"], str)
+        or not re.fullmatch(r"[a-f0-9]{32}", record["retryAttemptId"])
+    ):
+        raise ValueError("invalid native proof retry identity")
+    if "masterRender" in record:
+        if record["checkpoint"] != "deliver" or record["renderProfile"] != "master":
+            raise ValueError("invalid native master checkpoint")
+        validate_document(
+            record["masterRender"],
+            "avo.materialization.schema.json#/$defs/masterRender",
+        )
+
+
 def _proof_plan_record_shape(record):
     required = {
         "schemaVersion",
@@ -85,12 +105,11 @@ def _proof_plan_record_shape(record):
         "materializationHash",
     }
     if (
-        set(record) - {"soundMixReview"} != required
+        set(record) - {"soundMixReview", "retryAttemptId", "masterRender"} != required
         or record["schemaVersion"] != "1.0.0"
     ):
         raise ValueError("unsupported native proof materialization shape/version")
-    if "soundMixReview" in record and not isinstance(record["soundMixReview"], dict):
-        raise ValueError("invalid native proof sound review")
+    _proof_plan_record_extensions(record)
     if record["checkpoint"] not in {
         "cut-proof",
         "motion-proof",
@@ -200,6 +219,17 @@ def _historical_output_paths(root):
             yield path
 
 
+def _historical_roots(edit_dir, timeline_dir):
+    roots = {
+        edit_dir / folder: role
+        for folder, role in _HISTORICAL_OUTPUT_DIRECTORIES.items()
+    }
+    roots[edit_dir / "timeline" / "microproofs"] = "proof"
+    if timeline_dir is not None:
+        roots[Path(timeline_dir) / "microproofs"] = "proof"
+    return roots
+
+
 def inventory_historical_output_fingerprints(
     raw_dir: Path,
     *,
@@ -209,8 +239,7 @@ def inventory_historical_output_fingerprints(
     """Quarantine outputs, optionally excluding proven different-sized candidates."""
     edit_dir = Path(raw_dir).resolve() / "edit"
     records: dict[str, dict[str, Any]] = {}
-    for directory, role in _HISTORICAL_OUTPUT_DIRECTORIES.items():
-        root = edit_dir / directory
+    for root, role in _historical_roots(edit_dir, timeline_dir).items():
         if not root.is_dir():
             continue
         for path in _historical_output_paths(root):

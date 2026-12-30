@@ -120,6 +120,7 @@
       "properties": {
         "directory": { "type": "string", "default": "edit/timeline" },
         "reviewDirectory": { "type": "string", "default": "edit/review" },
+        "reuseOriginalMicroproofs": { "type": "boolean", "default": false },
         "generatedEdlPath": { "type": "string", "default": "edit/edl.json" },
         "canonicalFirst": { "type": "boolean", "default": true },
         "artifactPaths": {
@@ -173,6 +174,17 @@
           "type": "string",
           "enum": ["long-form", "shorts", "tiktok", "podcast-clip", "trailer", "music-video", "beat-edit"],
           "description": "Maps to default loudness reference preset when intent is platform_fit. Use beat-edit for /avo.beat-edit."
+        },
+        "masterResolution": {
+          "type": "object",
+          "description": "Explicit creator instruction or documented delivery requirement for a specific master canvas.",
+          "additionalProperties": false,
+          "required": ["width", "height", "reason"],
+          "properties": {
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "reason": { "type": "string", "pattern": "\\S" }
+          }
         },
         "maxDurationSec": { "type": "number" },
         "aspect": { "type": "string" }

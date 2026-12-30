@@ -279,6 +279,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_review.add_argument("--candidate", type=Path)
     run_review.add_argument("--materialization", type=Path)
+    run_review.add_argument(
+        "--regression-result",
+        type=Path,
+        help="Bind a failed native cut review and its verified regression for human inspection",
+    )
     run_review.add_argument("--dependency", action="append", default=[])
     run_review.add_argument("--window", action="append", default=[])
     run_review.add_argument("--term", action="append", default=[])
@@ -314,6 +319,8 @@ def build_parser() -> argparse.ArgumentParser:
     decide_review.add_argument("--materialization", type=Path, required=True)
     decide_review.add_argument("--actor", required=True)
     decide_review.add_argument("--reason", required=True)
+    decide_review.add_argument("--human-acceptance", type=Path)
+    decide_review.add_argument("--regression-result", type=Path)
     candidate_decision = review_sub.add_parser("decide-candidate")
     _project_arg(candidate_decision)
     candidate_decision.add_argument(
@@ -1804,6 +1811,24 @@ def _dispatch_review_decision(
     return handlers[args.review_command](args, workspace)
 
 
+def _human_cut_snapshot(workspace, args, materialization):
+    from avo.timeline.pipeline import TimelinePipeline
+
+    if getattr(args, "regression_result", None) is None:
+        return None
+    if (
+        args.checkpoint != "cut-proof"
+        or (materialization or {}).get("kind") != "proof-plan"
+    ):
+        raise ValueError(
+            "--regression-result requires a native cut-proof materialization"
+        )
+    snapshot = TimelinePipeline(workspace).active_candidate_snapshot()
+    if snapshot is None:
+        raise ValueError("human cut review requires an active candidate")
+    return snapshot
+
+
 def _review(args: argparse.Namespace) -> int:
     from avo.adapters.qc.registry import CheckpointQcRegistry
     from avo.adapters.transcribe.candidate import CandidateTranscriptionAdapter
@@ -1835,6 +1860,8 @@ def _review(args: argparse.Namespace) -> int:
             materialization_path=args.materialization,
             actor=args.actor,
             reason=args.reason,
+            human_acceptance=args.human_acceptance,
+            regression_path=args.regression_result,
         )
         _emit(result)
         return 0
@@ -1842,6 +1869,7 @@ def _review(args: argparse.Namespace) -> int:
     candidate, dependencies, materialization = _review_inputs(args)
     if args.adoption_review and args.checkpoint != "deliver":
         raise ValueError("adoption review requires the deliver checkpoint")
+    snapshot = _human_cut_snapshot(workspace, args, materialization)
     run_store = _start_cut_review(workspace, args, candidate)
 
     watch_policy = _workspace_watch_policy(
@@ -1871,6 +1899,10 @@ def _review(args: argparse.Namespace) -> int:
         materialization_path=args.materialization,
     )
     _record_review_side_state(run_store, result)
+    if all((snapshot is not None, result["state"] == "fail")):
+        result["humanCutReview"] = ApprovalService(workspace).record_human_cut_review(
+            snapshot, result["reviewPath"], materialization, args.regression_result
+        )
     _emit(result)
     return _review_exit_code([result["state"]])
 

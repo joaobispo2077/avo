@@ -730,6 +730,22 @@ Do not skip to polish while structure is unresolved.
 
 ## Master QC And Delivery
 
+Every master and final delivery MUST be a fresh, full render from the retained,
+fingerprinted raw originals and current canonical edit. Never promote, copy,
+transcode, or use an earlier proof, preview, proxy, cached program render,
+pre-master, master or delivery as picture or audio. Approval applies to editorial
+decisions and the exact new master. It cannot waive this requirement. Use
+microproofs only as validation evidence. Render directly to a new master path.
+
+Before choosing a final-master resolution for a camera-led edit, probe the
+retained camera originals and record the native display dimensions of the
+principal footage. Use those dimensions and the approved framing to set the
+master canvas. A lower-resolution master requires an explicit creator
+instruction or a documented delivery requirement. Review and proxy resolutions
+apply to their own exports. Fit lower-resolution inserts to the master canvas.
+Before handoff, probe the encoded master and fix any mismatch with the recorded
+resolution decision.
+
 Every master must pass editorial, audio, visual, caption, rights/policy, and
 technical QC. Verify the title/thumbnail promise, meaning preservation, facts,
 disclosures, intelligible audio, no clipping/sync drift/pops, readable visuals,

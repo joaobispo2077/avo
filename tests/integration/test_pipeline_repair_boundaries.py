@@ -138,6 +138,16 @@ def test_native_candidate_review_delivery_and_cleanup_are_exact_boundaries(
         workspace.store(name).load_index()["headRevisionId"] is None
         for name in ("bmap", "tracks", "animation")
     )
+    transcript_generator(candidate, tmp_path / "edit")
+    # Even in the synthetic assembly fixture the full program must be rendered
+    # again from the original, never copied from the reviewed cut.
+    from avo.adapters.media.timeline_render import TimelineRenderAdapter
+
+    basename = "pipeline-repair-master-v001"
+    master = tmp_path / "edit" / "masters" / f"{basename}.mp4"
+    master.parent.mkdir(parents=True, exist_ok=True)
+    TimelineRenderAdapter().render_proof_plan(plan, master, window=None)
+    candidate = master
     # These are explicit test stand-ins at the external transcript/review boundary.
     sidecars = transcript_generator(candidate, tmp_path / "edit")
     transcript = {
@@ -189,6 +199,13 @@ def test_native_candidate_review_delivery_and_cleanup_are_exact_boundaries(
     assembly_body = {
         "kind": "assembly",
         "materializationId": "assembly-fixture",
+        "renderProfile": "master",
+        "masterRender": {
+            "basis": "full-raw",
+            "width": plan["output"]["width"],
+            "height": plan["output"]["height"],
+            "sourceDimensions": {"camera": {"width": 128, "height": 72}},
+        },
         "output": file_fingerprint(candidate),
         "producer": {"name": "fixture-only"},
         "canonicalInputLock": plan["canonicalInputLock"],
@@ -197,8 +214,6 @@ def test_native_candidate_review_delivery_and_cleanup_are_exact_boundaries(
     assembly_path = tmp_path / "edit" / "delivery" / "assembly-fixture.json"
     atomic_write_json(assembly_path, assembly)
     delivery = DeliveryService(workspace)
-    basename = "pipeline-repair-master-v001"
-    master = tmp_path / "edit" / "masters" / f"{basename}.mp4"
     delivery.prepare(
         candidate=candidate,
         master=master,
@@ -214,13 +229,24 @@ def test_native_candidate_review_delivery_and_cleanup_are_exact_boundaries(
         ]
         == "delivered"
     )
-    build_reconstruction_bundle(workspace, master_basename=basename, actor="fixture")
+    captions = master.with_suffix(".srt")
+    captions.write_text("1\n00:00:00,000 --> 00:00:00,500\nfala\n", encoding="utf-8")
+    receipt = master.with_suffix(".delivery.json")
+    atomic_write_json(receipt, {"master": file_fingerprint(master)})
+    bundle = build_reconstruction_bundle(
+        workspace, master_basename=basename, actor="fixture"
+    )
+    retained = {
+        item["path"] for item in bundle["files"] if item["role"] == "master-sidecar"
+    }
+    assert retained == {p.relative_to(tmp_path).as_posix() for p in (captions, receipt)}
     scratch = tmp_path / "edit" / "cache.bin"
     scratch.write_bytes(b"disposable")
     runner = (lambda path: None) if partial_cleanup else None
     options = {"rimraf_runner": runner} if runner else {}
     outcome = project_inventory.run_cleanup(tmp_path, basename, **options)
     assert master.exists() and workspace.raw_dir.joinpath("camera.mkv").exists()
+    assert captions.exists() and receipt.exists()
     verify_reconstruction_bundle(tmp_path)
     assert (
         pipeline.active_candidate_snapshot()["snapshotHash"] == approved["snapshotHash"]

@@ -28,6 +28,12 @@ def probe_audio_sample_rate(selection: dict, locator: Path) -> int:
     return audio_sample_rate(selection, locator)
 
 
+def probe_display_dimensions(path: Path, stream_index: int | None = None):
+    from avo.adapters.media.ffprobe import display_dimensions
+
+    return display_dimensions(path, stream_index)
+
+
 def create_motion_materializer():
     """Supply the optional renderer only for an explicit canonical generation."""
 

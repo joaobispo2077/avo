@@ -212,6 +212,8 @@ _PROOF_CODE_PATHS = (
     Path(__file__).parent / "adapters" / "media" / "timeline_render.py",
     Path(__file__).parent / "audio_restoration.py",
     Path(__file__).parent / "timeline" / "proof_plan.py",
+    Path(__file__).parent / "timeline" / "proof_inputs.py",
+    Path(__file__).parent / "timeline" / "master_render.py",
     Path(__file__).parent / "timeline" / "contracts.py",
     Path(__file__).parent / "timeline" / "materialize.py",
     Path(__file__).parent / "timeline" / "generated_assets.py",

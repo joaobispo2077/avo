@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from avo.master_artifacts import resolve_final_masters, resolve_final_transcript
+from avo.master_artifacts import (
+    resolve_adjacent_master_sidecars,
+    resolve_final_masters,
+    resolve_final_transcript,
+)
 
 from .contracts import (
     content_hash,
@@ -917,6 +921,13 @@ def build_reconstruction_bundle(
     master, transcript = _final_artifacts(raw_dir, master_basename)
     canonical, graph_files = _artifact_graph(workspace, raw_dir)
     graph_files.extend(_optional_state_entries(workspace, raw_dir))
+    graph_files.extend(
+        _json_entries(raw_dir, workspace.timeline_dir / "approvals", "creator-approval")
+    )
+    graph_files.extend(
+        _entry(raw_dir, sidecar, "master-sidecar")
+        for sidecar in resolve_adjacent_master_sidecars(raw_dir, master_basename)
+    )
     review_entries = _review_entries(workspace, raw_dir)
     graph_files.extend(review_entries)
     graph_files.extend(_shorts_entries(raw_dir))
