@@ -7,9 +7,10 @@ compare every master with one source resolution or apply a universal bitrate.
 ## Applicability and defaults
 
 The `source-fidelity` evidence kind is required at `pre-master` and `deliver`.
-Earlier checkpoints are not applicable. A strict v1.1 assembly materialization
-is mandatory at final checkpoints; legacy cut-proof records remain readable but
-cannot prove final delivery.
+Final delivery requires a [fresh full render](native-master-adoption.md) from
+the current originals. A native deliver plan or canonical assembly binds the
+actual render to the exact output file. Legacy cut-proof records remain readable
+as review evidence.
 
 The generic policy prohibits media explicitly classified as `proof` or `proxy`
 when it is a base picture ancestor. It contains no platform geometry, frame
@@ -19,7 +20,7 @@ render contract. Codec bitrate rules apply only to the named codec family.
 ## Materialize an assembly
 
 ```text
-avo tracks render --project avo.project.json --output edit/masters/master.mp4 --profile delivery --render-contract render-contract.json
+avo tracks render --project avo.project.json --output edit/masters/master-v001.mp4 --profile delivery --render-contract render-contract.json
 ```
 
 `--render-contract` is required because output geometry and frame rate cannot be
@@ -30,8 +31,8 @@ provenance. Omission keeps the generic proof/proxy base prohibition.
 The immutable materialization binds current CMap, Sync, BMap, and Tracks
 revision hashes; raw fingerprints; projection and render-contract hashes;
 resolved policy; deterministic picture-lineage graph; producer identity; and
-the actual rendered output fingerprint. Unchanged inputs reuse the record;
-changed bytes or a conflicting record fail rather than overwrite it.
+the actual rendered output fingerprint. Master and delivery profiles always
+perform a new full render. Choose a new version if the output already exists.
 
 ## Picture contributors and transformations
 
@@ -53,8 +54,8 @@ avo review run --project avo.project.json --checkpoint pre-master --materializat
 avo deliver prepare --project avo.project.json --materialization edit/timeline/materializations/assembly/<record>.json --master edit/masters/master-v001.mp4
 ```
 
-The candidate defaults to the materialized output; `--candidate` may name
-another path only when its bytes are identical. Review derives canonical
+The candidate defaults to the materialized output. Delivery requires that exact
+path even if a different file contains identical bytes. Review derives canonical
 dependencies and adds materialization, policy, and lineage hashes to candidate
 identity. Policy or timeline changes stale prior evidence.
 
@@ -62,7 +63,7 @@ Evaluation order is: record/output hashes, current locks, graph and contributor
 hashes, declared transformations, probed render contract, then prohibited
 picture ancestry. A profile or ancestry violation is `fail`. Missing, stale,
 contradictory, or invalid prerequisites are `error`/`blocked` with exact
-remediation. Delivery copies only matching bytes and retains the materialization
+remediation. Delivery verifies the direct render and retains the materialization
 path/hash, output hash, policy hash, lineage hash, and root IDs in
 `delivery-manifest.json`.
 

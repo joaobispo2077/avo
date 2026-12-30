@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,50 @@ def _has_display_rotation(stream):
     return any(
         value is not None and _number_or_none(value, float) != 0 for value in values
     )
+
+
+def display_dimensions(path, stream_index=None):
+    """Measure one local picture stream in display pixels, including SAR and rotation."""
+    from .camera import _rotation
+
+    selector = "V:0" if stream_index is None else str(stream_index)
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                *local_source_arguments(path),
+                "-select_streams",
+                selector,
+                "-show_entries",
+                INVENTORY_ENTRIES,
+                "-of",
+                "json",
+                "-i",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        (stream,) = json.loads(result.stdout)["streams"]
+        aspect = stream.get("sample_aspect_ratio") or "1:1"
+        sar = Fraction(aspect.replace(":", "/"))
+        width, height = round(stream["width"] * sar), stream["height"]
+        if stream["codec_type"] != "video" or min(width, height) <= 0:
+            raise ValueError("invalid video geometry")
+        if _rotation(stream) % 180:
+            width, height = height, width
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        KeyError,
+        ValueError,
+        ZeroDivisionError,
+    ) as exc:
+        raise ValueError(f"cannot measure display dimensions: {path}") from exc
+    return {"width": width, "height": height}
 
 
 def _audio_stream(stream):

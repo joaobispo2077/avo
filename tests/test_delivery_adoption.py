@@ -21,7 +21,11 @@ def _write(path: Path, payload: dict) -> Path:
 
 @pytest.fixture
 def adoption(tmp_path, monkeypatch):
-    master = tmp_path / "edit" / "proofs" / "approved-master.mp4"
+    master = tmp_path / "edit" / "masters" / "approved-master.mp4"
+    monkeypatch.setattr(
+        "avo.timeline.master_render.probe_display_dimensions",
+        lambda _: {"width": 640, "height": 360},
+    )
     master.parent.mkdir(parents=True)
     master.write_bytes(b"exact-approved-master")
     heads = {
@@ -33,6 +37,13 @@ def adoption(tmp_path, monkeypatch):
     body = {
         "kind": "assembly",
         "materializationId": "assembly-fixture",
+        "renderProfile": "master",
+        "masterRender": {
+            "basis": "full-raw",
+            "width": 640,
+            "height": 360,
+            "sourceDimensions": {"camera": {"width": 640, "height": 360}},
+        },
         "output": file_fingerprint(master),
         "canonicalInputLock": dict(heads),
         "proofPlanHash": "a" * 64,
@@ -158,6 +169,7 @@ def adoption(tmp_path, monkeypatch):
     pipeline_path = _write(tmp_path / "edit" / "timeline" / "pipeline-run.json", {})
     workspace = SimpleNamespace(
         raw_dir=tmp_path,
+        project={},
         pipeline_run_path=pipeline_path,
         active_dependency_snapshot=lambda: heads,
         require_active=lambda name: {"activeState": "valid"},
@@ -176,7 +188,6 @@ def adoption(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("adoption must not copy or transcribe")
 
-    monkeypatch.setattr("avo.timeline.delivery._copy_verified_master", forbidden)
     monkeypatch.setattr(
         "avo.final_transcript_artifacts.generate_from_master", forbidden
     )
@@ -211,7 +222,7 @@ def test_adopt_existing_preserves_master_sidecars_and_is_idempotent(adoption):
     assert before == {
         path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths
     }
-    assert not (adoption.service.workspace.raw_dir / "edit" / "masters").exists()
+    assert list(adoption.master.parent.iterdir()) == [adoption.master]
 
 
 @pytest.mark.parametrize("missing", ["json", "txt", "md", "srt"])

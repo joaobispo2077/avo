@@ -86,13 +86,27 @@ def workspace(tmp_path: Path) -> TimelineWorkspace:
     return TimelineWorkspace.from_project(project)
 
 
-def test_master_transcript_and_delivery_are_exact_byte_bound(tmp_path: Path):
-    candidate = tmp_path / "candidate.mp4"
+def test_master_transcript_and_delivery_are_exact_byte_bound(
+    tmp_path: Path, monkeypatch
+):
+    candidate = tmp_path / "edit" / "masters" / "delivery-master-v001.mp4"
+    candidate.parent.mkdir(parents=True)
+    monkeypatch.setattr(
+        "avo.timeline.master_render.probe_display_dimensions",
+        lambda _: {"width": 1920, "height": 1080},
+    )
     candidate.write_bytes(b"frozen-master-candidate")
     materialization_body = {
         "schemaVersion": "1.1.0",
         "kind": "assembly",
         "materializationId": "assembly-test",
+        "renderProfile": "delivery",
+        "masterRender": {
+            "basis": "full-raw",
+            "width": 1920,
+            "height": 1080,
+            "sourceDimensions": {"camera": {"width": 1920, "height": 1080}},
+        },
         "output": file_fingerprint(candidate),
         "deliveryFidelityPolicy": {
             "policyId": "avo.delivery-fidelity",
@@ -149,7 +163,7 @@ def test_master_transcript_and_delivery_are_exact_byte_bound(tmp_path: Path):
         service.approve(actor="creator", reason="old approval cannot survive")
 
 
-def test_prepare_rejects_changed_copy_before_publishing_master(tmp_path, monkeypatch):
+def test_prepare_never_copies_a_candidate_to_master(tmp_path):
     candidate = tmp_path / "candidate.mp4"
     candidate.write_bytes(b"canonical-candidate")
     body = {
@@ -165,12 +179,8 @@ def test_prepare_rejects_changed_copy_before_publishing_master(tmp_path, monkeyp
     materialization_path = tmp_path / "assembly.json"
     materialization_path.write_text(json.dumps(materialization), encoding="utf-8")
 
-    def corrupt_copy(_source, target):
-        Path(target).write_bytes(b"not-the-candidate")
-
-    monkeypatch.setattr("avo.timeline.delivery.shutil.copyfile", corrupt_copy)
     master = tmp_path / "edit" / "masters" / "master.mp4"
-    with pytest.raises(DeliveryError, match="copied master bytes differ"):
+    with pytest.raises(DeliveryError, match="render directly"):
         DeliveryService(workspace(tmp_path)).prepare(
             candidate=candidate,
             master=master,

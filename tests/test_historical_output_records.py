@@ -128,6 +128,50 @@ def _assembly_record(tmp_path):
     return value
 
 
+@pytest.mark.parametrize(
+    "role",
+    ["proof-plan", "preview", "masters", "delivery", "timeline/microproofs", "review"],
+)
+def test_master_preflight_rejects_a_renamed_output(tmp_path, role):
+    from avo.timeline.proof_plan import ProofPlanCompiler, ProofPlanError
+    from test_proof_plan import (
+        proof_request,
+        registry,
+        regression_contract,
+        workspace_with_heads,
+    )
+
+    workspace = workspace_with_heads(tmp_path)
+    source = tmp_path / "camera.mov"
+    source.write_bytes(b"previously rendered picture and audio")
+    fingerprint = file_fingerprint(source)
+    if role == "proof-plan":
+        output = {**fingerprint, "locator": str(tmp_path / "deleted.mkv")}
+        previous = _record(tmp_path, role, output=output)
+        previous.update(checkpoint="cut-proof", retryAttemptId="a" * 32)
+        previous.pop("materializationHash")
+        previous["materializationHash"] = content_hash(previous)
+        _write(tmp_path, previous)
+    else:
+        previous = tmp_path / "edit" / role / "output.mp4"
+        previous.parent.mkdir(parents=True)
+        previous.write_bytes(source.read_bytes())
+    compiler = ProofPlanCompiler(workspace, registry())
+    request = proof_request(tmp_path)
+    request.update(checkpoint="deliver", renderProfile="master")
+    request["sourceFingerprints"]["camera-1"] = fingerprint["sha256"]
+    plan = compiler.compile(request, regression_contract=regression_contract())
+    with pytest.raises(ProofPlanError) as error:
+        compiler.require_preflight(
+            plan,
+            media_inputs={"camera-1": source},
+            tool_readiness={"proof-plan-executor": True, "ffmpeg": True},
+        )
+    assert error.value.code == "PROOF_FORBIDDEN_ANCESTOR"
+    assert str(source) in str(error.value)
+    assert "camera-1" in str(error.value)
+
+
 def test_valid_assembly_output_does_not_quarantine_raw_lineage_or_lock(tmp_path):
     _write(tmp_path, _assembly_record(tmp_path))
     known = migration.inventory_historical_output_fingerprints(tmp_path)

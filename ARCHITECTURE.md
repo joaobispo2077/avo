@@ -1,5 +1,11 @@
 # AVO architecture
 
+The [human cut review](docs/human-cut-review.md) path keeps creator decisions
+separate from automated findings. The CLI supplies an explicit acceptance to
+the approval service. The service verifies the active cut and evidence before
+the existing event store and pipeline advance. Other checkpoints retain their
+own gates.
+
 Native Shorts delivery lookup is shared by inventory and reconstruction through
 `avo.master_artifacts`. It consumes batch manifest item records and resolves their
 JSON sidecars without relocating media or creating approval. Legacy individual
@@ -471,6 +477,17 @@ are fingerprinted together. Failed or interrupted automatic judgments remain
 unchanged; human acceptance is never serialized as an AI pass or a successful
 regression. Strict automatic approval remains the default. Human authority does
 not replace byte identity, source lineage or transcript provenance checks.
+Every new master runs the full program from raw sources. The native renderer
+requires a dedicated `deliver` plan with the `master` profile. The assembly
+renderer bypasses reuse for `master` and `delivery`. Both write directly to a
+new file under `edit/masters` and bind `masterRender` to their immutable record.
+Source admission checks current fingerprints and rejects known outputs even
+when renamed. The composition bridge supplies display geometry from FFprobe.
+The timeline verifies the recorded canvas, actual output and exact path
+when preparing, registering or approving delivery. Older records can still
+identify prohibited ancestors, but cannot authorize a new delivery. Human
+approval cannot promote a proof. See [master delivery](docs/native-master-adoption.md)
+and the synthetic OTIO-to-master test in `tests/integration/test_raw_master_delivery.py`.
 
 Human-final delivery and administrative archive events retain the historical
 candidate references and identify the final master directly. Administrative
@@ -1000,6 +1017,17 @@ The provider settings validator retains its existing beside-launcher compatibili
 Compatibility also preserves generic projects whose inferred provider has no manifest: absent provider preferences inherit global/default settings. Explicit provider targets and existing malformed manifests still fail validation; inspection does not create provider files. This keeps optional creative briefing and raw project intake usable without broadening preference writes.
 
 Native proof review shares the existing cut-lineage dispatcher and source-fidelity adapter. Later checkpoints use the generic persisted ProofPlan verifier, while cut-proof retains its strict checkpoint verifier. Native final fidelity derives an explicit `nativeBasis` from current plan/source/generated provenance, microproof gate and actual FFprobe observations; it never fabricates legacy delivery-policy/picture-lineage envelopes. Its verified scope is progressive 8-bit SDR with the executor's supported frozen graph, exact geometry/rational rate/frame count/codecs/pixel format and stereo audio/duration. Untagged 8-bit source is interpreted as SDR; HDR/wide-gamut/high-bit-depth/interlaced or unsupported graphs remain blocked. Existing assembly evaluation and human, transcript, rights/accessibility and Watch authority are unchanged.
+
+Later native proof review can reopen original trim bindings from the frozen
+graph where the current CMap and Tracks do not enumerate them. Preflight still
+verifies the locked source bytes, ancestry, implementation and microproof gate.
+Review checks visual ranges on the proof frame clock and joins between
+CMap-selected dialogue ranges on its output sample clock. An insert can shift
+both clocks or use the original camera for a moment outside the dialogue cut.
+Fidelity verifies native producer identity and version without treating extra
+recorded encode or audio settings as a different producer. It validates event
+and mix bindings with the proof executor and budgets full decoded frame counts
+against the frozen program length.
 
 Regression revalidation uses the native dependency dispatcher to verify native
 ProofPlan source aliases and their aggregate raw hash. Legacy assembly

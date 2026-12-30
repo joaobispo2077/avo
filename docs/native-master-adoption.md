@@ -1,9 +1,38 @@
-# Existing-master adoption without copying
+# Delivering a full render from raw sources
 
-Adoption is an explicit administrative route for an existing approved master.
-It does not re-render, copy or relocate the media, regenerate transcripts, or
-replace historical editorial records. The legacy `deliver prepare` workflow
-remains available with its original copy-and-review behavior.
+Render the complete video and audio directly to a new versioned file under
+`edit/masters`. Build a native plan with `checkpoint` set to `deliver` and
+`renderProfile` set to `master`, or use a canonical assembly with a `master`
+or `delivery` profile. These builds refuse occupied targets. The full render
+reopens fingerprinted source media. A review proof, pre-master, earlier final
+or cached program is never an input or a delivery candidate.
+
+The materialization records the native display dimensions of the retained
+video sources and the chosen output canvas. To document a creator instruction
+or delivery requirement for a smaller canvas, set `deliverable.masterResolution`
+in the project declaration to the exact width, height and reason. For example,
+a broadcaster requiring 1080p can be recorded as follows.
+
+```json
+{
+  "deliverable": {
+    "masterResolution": {
+      "width": 1920,
+      "height": 1080,
+      "reason": "Broadcaster requires 1920x1080 SDR"
+    }
+  }
+}
+```
+
+`deliver prepare` reads the direct output, transcribes it and runs final
+review. Supply the same file as `--master` and the materialization output.
+A changed path, a missing full-render record or an encoded size mismatch blocks
+delivery. Render a new master if the existing file has no such record.
+
+Adoption registers a master that already completed this full raw render and
+has its own exact review and transcripts. It never generates, copies or
+relocates media.
 
 `deliver adopt` requires the existing master, canonical assembly, persisted
 delivery review and four existing transcript sidecars (JSON, TXT, MD and SRT).
@@ -55,6 +84,11 @@ At the service boundary, pass `review_path=None` and
 The ordinary automated review and the human-final disposition are mutually
 exclusive inputs. The default route continues requiring the complete automated
 review and approved native snapshot described above.
+
+For native delivery the immutable materialization, current raw source and
+implementation bindings, microproof gate, direct output path and encoded
+dimensions must all match. A pre-master proof remains ineligible even when
+its profile name is `master` and the creator approves the edit.
 
 The human-final route can accept an automated failure, unresolved judgment or
 interrupted Watch run because the user's final review is authoritative. The

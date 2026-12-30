@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import shutil
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from avo import final_transcript_artifacts
 
@@ -38,6 +36,13 @@ def _validate_materialization(
         )
     if materialization_path is None or not Path(materialization_path).is_file():
         raise DeliveryError("persisted canonical assembly materialization is missing")
+    if (
+        _load_document(Path(materialization_path), "master materialization")
+        != materialization
+    ):
+        raise DeliveryError(
+            "persisted master materialization differs from supplied record"
+        )
     expected_hash = _document_hash(materialization, "materializationHash")
     if materialization.get("materializationHash") != expected_hash:
         raise DeliveryError("assembly materialization hash is invalid")
@@ -53,21 +58,24 @@ def _validate_materialization(
     return candidate_fingerprint, output_hash
 
 
-def _copy_verified_master(candidate: Path, master: Path, expected_hash: str) -> dict:
-    if master.exists():
-        raise DeliveryError(f"immutable master already exists: {master}")
-    master.parent.mkdir(parents=True, exist_ok=True)
-    temporary = master.with_name(f".{master.name}.{uuid4().hex}.tmp")
-    shutil.copyfile(candidate, temporary)
-    temporary_fingerprint = file_fingerprint(temporary)
-    if temporary_fingerprint["sha256"] != expected_hash:
-        temporary.unlink(missing_ok=True)
-        raise DeliveryError("copied master bytes differ from materialized output")
-    temporary.replace(master)
-    master_fingerprint = file_fingerprint(master)
-    if master_fingerprint["sha256"] != expected_hash:
-        raise DeliveryError("copied master bytes differ from materialized output")
-    return master_fingerprint
+def _require_adoptable_materialization(materialization, human_final_disposition_path):
+    kind = materialization.get("kind")
+    if kind != "assembly" and not (
+        kind == "proof-plan" and human_final_disposition_path is not None
+    ):
+        raise DeliveryError(
+            "existing-master adoption requires an assembly materialization "
+            "or a native proof with an explicit human-final disposition"
+        )
+
+
+def _require_full_master(workspace, materialization, master):
+    from .master_render import require_master_render
+
+    try:
+        require_master_render(workspace, materialization, master)
+    except (OSError, ValueError) as exc:
+        raise DeliveryError(str(exc)) from exc
 
 
 def _canonical_dependencies(
@@ -276,14 +284,10 @@ def _human_final_review(
 
 
 def _require_native_delivery_materialization(
-    workspace, candidate, materialization, path, dependencies
+    workspace, candidate, materialization, dependencies
 ):
     from .approval_service import require_native_proof_materialization
 
-    if _load_document(path, "native proof materialization") != materialization:
-        raise DeliveryError(
-            "persisted native proof materialization differs from supplied record"
-        )
     try:
         expected = require_native_proof_materialization(
             workspace, materialization, candidate
@@ -432,7 +436,6 @@ class DeliveryService:
                 self.workspace,
                 candidate,
                 materialization,
-                Path(materialization_path),
                 canonical_dependencies,
             )
             candidate_snapshot = self._require_native_candidate_snapshot(
@@ -473,6 +476,11 @@ class DeliveryService:
         master = Path(master).resolve()
         if not candidate.is_file():
             raise DeliveryError(f"candidate does not exist: {candidate}")
+        if candidate != master:
+            raise DeliveryError(
+                "render directly to the master path, never copy a proof or candidate"
+            )
+        _require_full_master(self.workspace, materialization, master)
         (
             materialized_output_hash,
             candidate_snapshot,
@@ -485,7 +493,9 @@ class DeliveryService:
             dependencies,
             motion_review,
         )
-        master_fp = _copy_verified_master(candidate, master, materialized_output_hash)
+        master_fp = file_fingerprint(master)
+        if master_fp["sha256"] != materialized_output_hash:
+            raise DeliveryError("master changed during preparation")
 
         edit_dir = self.workspace.raw_dir / "edit"
         sidecars = transcript_generator(
@@ -597,10 +607,9 @@ class DeliveryService:
             raise DeliveryError(
                 "review and human-final disposition are exclusive; provide exactly one"
             )
-        if materialization.get("kind") != "assembly":
-            raise DeliveryError(
-                "existing-master adoption requires an assembly materialization"
-            )
+        _require_adoptable_materialization(
+            materialization, human_final_disposition_path
+        )
         master = Path(master).resolve()
         materialization_path = Path(materialization_path).resolve()
         if (
@@ -610,13 +619,7 @@ class DeliveryService:
             raise DeliveryError(
                 f"existing master is missing or outside the project: {master}"
             )
-        if (
-            _load_document(materialization_path, "assembly materialization")
-            != materialization
-        ):
-            raise DeliveryError(
-                "persisted assembly materialization differs from supplied record"
-            )
+        _require_full_master(self.workspace, materialization, master)
         fingerprint, output_hash = _validate_materialization(
             master, materialization, materialization_path
         )
@@ -738,6 +741,7 @@ class DeliveryService:
             }:
                 raise DeliveryError(f"existing transcript artifact changed: {kind}")
         human_reference = manifest["adoption"].get("humanFinalDisposition")
+        _require_adoptable_materialization(materialization, human_reference)
         if human_reference is not None:
             self._validate_human_adoption(
                 manifest, current, materialization, human_reference
@@ -791,6 +795,7 @@ class DeliveryService:
         materialization = _validate_materialization_reference(
             manifest.get("materialization") or {}, current
         )
+        _require_full_master(self.workspace, materialization, master)
         expected_snapshot = manifest.get("candidateSnapshot")
         if expected_snapshot is not None:
             active_snapshot = self._require_candidate_snapshot(current)
@@ -798,8 +803,7 @@ class DeliveryService:
                 raise DeliveryError("delivery candidate snapshot is stale")
         if manifest.get("adoption", {}).get("mode") == "existing-master":
             self._validate_adoption(manifest, current)
-
-        if materialization.get("kind") == "proof-plan":
+        elif materialization.get("kind") == "proof-plan":
             materialization = _load_document(
                 Path(manifest["materialization"]["path"]),
                 "native proof materialization",
@@ -808,7 +812,6 @@ class DeliveryService:
                 self.workspace,
                 master,
                 materialization,
-                Path(manifest["materialization"]["path"]),
                 manifest["dependencies"],
             )
             self._require_native_candidate_snapshot(

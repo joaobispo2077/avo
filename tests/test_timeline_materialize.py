@@ -90,8 +90,9 @@ def _lineage(lock: dict, output: dict) -> dict:
     return {**body, "pictureLineageHash": content_hash(body)}
 
 
+@pytest.mark.parametrize("profile", ["preview", "master", "delivery"])
 def test_assembly_materialization_binds_locks_policy_lineage_and_output(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, profile
 ):
     workspace = SimpleNamespace(timeline_dir=tmp_path / "edit" / "timeline")
     workspace.timeline_dir.mkdir(parents=True)
@@ -116,21 +117,45 @@ def test_assembly_materialization_binds_locks_policy_lineage_and_output(
     )
     renderer = FakeRender()
     output = tmp_path / "edit" / "master.mp4"
+    master_record = {
+        "basis": "full-raw",
+        "width": 1920,
+        "height": 1080,
+        "sourceDimensions": {"camera": {"width": 1920, "height": 1080}},
+    }
+    monkeypatch.setattr(
+        "avo.timeline.master_render.master_render_record",
+        lambda *args, **kwargs: master_record,
+    )
     first = materialize_assembly(
         workspace=workspace,
         output_path=output,
         render_contract=policy["renderContract"],
         delivery_fidelity_policy=policy,
         render_port=renderer,
+        render_profile=profile,
     )
-    second = materialize_assembly(
-        workspace=workspace,
-        output_path=output,
-        render_contract=policy["renderContract"],
-        delivery_fidelity_policy=policy,
-        render_port=renderer,
-    )
-    assert first == second
+    if profile == "preview":
+        second = materialize_assembly(
+            workspace=workspace,
+            output_path=output,
+            render_contract=policy["renderContract"],
+            delivery_fidelity_policy=policy,
+            render_port=renderer,
+            render_profile=profile,
+        )
+        assert first == second
+    else:
+        assert first["masterRender"] == master_record
+        with pytest.raises(ValueError, match="fresh output path"):
+            materialize_assembly(
+                workspace=workspace,
+                output_path=output,
+                render_contract=policy["renderContract"],
+                delivery_fidelity_policy=policy,
+                render_port=renderer,
+                render_profile=profile,
+            )
     assert len(renderer.calls) == 1
     assert first["canonicalInputLock"] == _lock()
     assert first["output"] == file_fingerprint(output)
@@ -167,6 +192,7 @@ def test_assembly_rejects_stale_immutable_record(tmp_path, monkeypatch):
         render_contract=policy["renderContract"],
         delivery_fidelity_policy=policy,
         render_port=FakeRender(),
+        render_profile="preview",
     )
     record_path = (
         workspace.timeline_dir
@@ -184,4 +210,5 @@ def test_assembly_rejects_stale_immutable_record(tmp_path, monkeypatch):
             render_contract=policy["renderContract"],
             delivery_fidelity_policy=policy,
             render_port=FakeRender(),
+            render_profile="preview",
         )

@@ -1382,6 +1382,55 @@ class ProofPlanCompiler:
                 )
         return blockers
 
+    def _master_source_blockers(self, plan, fingerprints):
+        from .media_admission import MediaAdmissionError, require_no_forbidden_outputs
+        from .migration import inventory_historical_output_fingerprints
+        from .proof_inputs import require_master_source_bindings
+
+        if plan.get("checkpoint") != "deliver":
+            return []
+        if plan.get("renderProfile") != "master":
+            return [
+                self._blocker(
+                    "PROOF_MASTER_PROFILE_REQUIRED",
+                    "Delivery requires the master render profile",
+                    "Compile a deliver plan with renderProfile master",
+                )
+            ]
+        contributors = [
+            {**fingerprint, "nodeId": source_id}
+            for source_id, fingerprint in fingerprints.items()
+        ]
+        try:
+            outputs = inventory_historical_output_fingerprints(
+                self.workspace.raw_dir,
+                timeline_dir=self.workspace.timeline_dir,
+                candidate_sizes=frozenset(item["sizeBytes"] for item in contributors),
+            )
+            require_no_forbidden_outputs(contributors, known_outputs=outputs)
+            require_master_source_bindings(self.workspace, plan, fingerprints)
+        except MediaAdmissionError as error:
+            finding = error.finding
+            return [
+                self._blocker(
+                    error.code,
+                    f"Master source {finding['nodeId']} at {finding['locator']} "
+                    f"matches a prior {finding['outputRole']}",
+                    "Restore the original media and compile a new delivery plan",
+                    entity_ref=finding["nodeId"],
+                    actual=finding,
+                )
+            ]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return [
+                self._blocker(
+                    "PROOF_MASTER_SOURCES_UNVERIFIED",
+                    str(error),
+                    "Restore the original source bindings and project output history",
+                )
+            ]
+        return []
+
     def preflight(
         self,
         plan: dict[str, Any],
@@ -1408,6 +1457,7 @@ class ProofPlanCompiler:
         blockers.extend(self._generated_preflight(plan, tool_readiness))
         lock = plan.get("canonicalInputLock") or {}
         resolved_paths: dict[str, Path] = {}
+        fingerprints = {}
         for key, expected in sorted(lock.items()):
             if not key.startswith("source:"):
                 continue
@@ -1472,7 +1522,8 @@ class ProofPlanCompiler:
                     )
                 )
                 continue
-            actual = file_fingerprint(path)["sha256"]
+            fingerprints[source_id] = file_fingerprint(path)
+            actual = fingerprints[source_id]["sha256"]
             if actual != expected:
                 blockers.append(
                     self._blocker(
@@ -1484,6 +1535,7 @@ class ProofPlanCompiler:
                         actual=actual,
                     )
                 )
+        blockers.extend(self._master_source_blockers(plan, fingerprints))
         output = Path(str((plan.get("output") or {}).get("path") or "")).resolve()
         aliases = [
             source_id for source_id, path in resolved_paths.items() if path == output

@@ -530,12 +530,9 @@ def test_finding_recheck_must_cover_current_candidate_after_the_recorded_fix(
 
 @pytest.fixture
 def delivery_case(subject, monkeypatch):
-    from avo.timeline import delivery
     from tests.test_delivery_adoption import adoption as adoption_fixture
 
-    copy_master = delivery._copy_verified_master
     data = adoption_fixture.__wrapped__(subject.root, monkeypatch)
-    monkeypatch.setattr(delivery, "_copy_verified_master", copy_master)
     subject.candidate = data.master
     source_dependencies = {
         key: value
@@ -545,7 +542,7 @@ def delivery_case(subject, monkeypatch):
     subject.dependencies = {**data.kwargs["dependencies"], **source_dependencies}
     subject.render_profile = "master"
     package = _prepare(subject)
-    master = subject.root / "edit" / "masters" / "motion-final.mp4"
+    master = data.master
     runs = []
 
     class Runner:
@@ -612,14 +609,14 @@ def test_delivery_adds_bound_motion_identity_without_skipping_final_review_or_ap
     assert manifest["review"]["state"] == "ai-passed"
 
 
-def test_stale_motion_review_blocks_delivery_before_copying_a_master(delivery_case):
+def test_stale_motion_review_blocks_delivery_without_altering_master(delivery_case):
     from avo.timeline.delivery import DeliveryError
 
     case = delivery_case
     Path(case.package["artifacts"][0]["path"]).write_bytes(b"stale preview")
     with pytest.raises(DeliveryError, match="(?i)motion|code.drawn|review|artifact"):
         case.data.service.prepare(**case.kwargs)
-    assert not case.master.exists()
+    assert case.master.read_bytes() == b"exact-approved-master"
     assert not case.data.service.manifest_path.exists()
 
 
@@ -644,7 +641,8 @@ def native_delivery_case(delivery_case, subject, monkeypatch):
     body = {
         "schemaVersion": "1.0.0",
         "kind": "proof-plan",
-        "checkpoint": "pre-master",
+        "checkpoint": "deliver",
+        "masterRender": old["masterRender"],
         "materializationId": "proof-build-unit",
         "proofPlanId": "proof-plan-" + "a" * 12,
         "proofPlanHash": old["proofPlanHash"],
@@ -739,7 +737,7 @@ def test_native_proof_delivery_cannot_bypass_stale_native_sources_or_microproofs
     )
     with pytest.raises(DeliveryError, match="source|microproof"):
         case.data.service.prepare(**case.kwargs)
-    assert not case.master.exists()
+    assert case.master.read_bytes() == b"exact-approved-master"
 
 
 @pytest.mark.parametrize(
@@ -765,7 +763,7 @@ def test_native_proof_delivery_requires_exact_approved_candidate_snapshot(
         case.data.snapshot["approval"] = None
     with pytest.raises(DeliveryError, match="snapshot|candidate"):
         case.data.service.prepare(**case.kwargs)
-    assert not case.master.exists()
+    assert case.master.read_bytes() == b"exact-approved-master"
 
 
 @pytest.fixture
@@ -928,4 +926,4 @@ def test_native_delivery_rejects_motion_sources_absent_from_its_frozen_plan(
     case.kwargs["motion_review"] = _prepare(subject)
     with pytest.raises(DeliveryError, match="motion.*source|input lock"):
         case.data.service.prepare(**case.kwargs)
-    assert not case.master.exists()
+    assert case.master.read_bytes() == b"exact-approved-master"
