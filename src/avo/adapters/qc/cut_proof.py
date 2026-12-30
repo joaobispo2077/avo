@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from avo.timeline.contracts import content_hash, file_fingerprint, validate_document
+from avo.timeline.import_layout import audio_sample_ranges
 from avo.timeline.lineage import (
     lineage_from_materialization,
     validate_audiovisual_lineage,
@@ -44,6 +46,154 @@ def _join_windows(workspace: Any) -> list[dict[str, Any]]:
                 }
             )
     return windows
+
+
+def _retained_dialogue_edge(node, source_id, ranges, *, entering):
+    source_range = node.get("sourceRange") or {}
+    if not source_range:
+        return False
+    if entering:
+        sample = source_range["startSample"]
+    else:
+        sample = source_range["endSampleExclusive"] - 1
+    position = sample / node["sourceSampleRate"]
+    return any(start <= position < end for start, end in ranges.get(source_id, ()))
+
+
+def _audio_key(source_id, stream, source, output):
+    return (
+        source_id,
+        stream,
+        source["startSample"],
+        source["endSampleExclusive"],
+        output["startSample"],
+        output["endSampleExclusive"],
+    )
+
+
+def _placed_audio_tracks(layout):
+    active = {
+        track["trackId"]
+        for track in layout["tracks"]
+        if track["kind"] == "audio" and track["enabled"] and not track["muted"]
+    }
+    tracks = {}
+    for item in layout["placements"]:
+        if (
+            item["trackId"] not in active
+            or item["mediaKind"] != "audio"
+            or not item["enabled"]
+            or item.get("muted", False)
+        ):
+            continue
+        stream = item["routing"]["audioSelection"]["streamIndex"]
+        key = _audio_key(item["sourceId"], stream, *audio_sample_ranges(item))
+        tracks.setdefault(key, set()).add(item["trackId"])
+    return tracks
+
+
+def _native_speech_join_windows(plan, retained_ranges, *, placed_tracks=None):
+    graph = plan["audioGraph"]
+    rate = graph["sampleRate"]
+    trims = {
+        op["parameters"]["nodeId"]: op["parameters"]
+        for op in graph["operations"]
+        if op["kind"] == "trim"
+    }
+    groups = {}
+    for node in graph["nodes"]:
+        if node["kind"] not in {"source", "silence"}:
+            continue
+        if placed_tracks is None:
+            groups.setdefault(None, []).append(node)
+        elif node["kind"] == "source":
+            trim = trims[node["nodeId"]]
+            key = _audio_key(
+                trim["sourceId"],
+                trim["source"]["streamIndex"],
+                node["sourceRange"],
+                node["outputRange"],
+            )
+            for track in placed_tracks.get(key, ()):
+                groups.setdefault(track, []).append(node)
+    windows = []
+    for lead in groups.values():
+        lead.sort(key=lambda node: node["outputRange"]["startSample"])
+        windows.extend(_speech_joins(lead, trims, rate, retained_ranges))
+    return windows
+
+
+def _speech_joins(lead, trims, rate, retained_ranges):
+    windows = []
+    for left, right in pairwise(lead):
+        boundary = right["outputRange"]["startSample"]
+        left_id, right_id = left["nodeId"], right["nodeId"]
+        if left["outputRange"]["endSampleExclusive"] != boundary:
+            continue
+        if retained_ranges is not None and not (
+            _retained_dialogue_edge(
+                left,
+                trims.get(left_id, {}).get("sourceId"),
+                retained_ranges,
+                entering=False,
+            )
+            and _retained_dialogue_edge(
+                right,
+                trims.get(right_id, {}).get("sourceId"),
+                retained_ranges,
+                entering=True,
+            )
+        ):
+            continue
+        center = boundary / rate
+        windows.append(
+            {
+                "start": max(0.0, center - 0.25),
+                "end": center + 0.25,
+                "reason": f"join:{left_id}->{right_id}",
+            }
+        )
+    return windows
+
+
+def _native_review_windows(workspace, materialization):
+    from avo.timeline.proof_plan import ProofPlanCompiler
+
+    plan = ProofPlanCompiler(workspace).load(materialization["proofPlanId"])
+    store = workspace.store("cmap")
+    index = workspace.require_active("cmap")
+    cmap = store.revision(index["headRevisionId"])["snapshot"]
+    if cmap.get("layoutMode") == "placed":
+        speech = _native_speech_join_windows(
+            plan, None, placed_tracks=_placed_audio_tracks(cmap["layout"])
+        )
+    else:
+        retained_ranges = {}
+        for segment in cmap["segments"]:
+            retained_ranges.setdefault(segment["sourceId"], []).append(
+                (_seconds(segment["in"]), _seconds(segment["out"]))
+            )
+        speech = _native_speech_join_windows(plan, retained_ranges)
+    rate = plan["output"]["frameRate"]
+    seconds_per_frame = rate["den"] / rate["num"]
+    visual = [
+        {
+            "start": window["startFrame"] * seconds_per_frame,
+            "end": window["endFrameExclusive"] * seconds_per_frame,
+            "reason": f"microproof:{index + 1}",
+        }
+        for index, window in enumerate(plan["validationPlan"].get("microproof", []))
+    ]
+    visual.extend(
+        {
+            "start": op["outputRange"]["startFrame"] * seconds_per_frame,
+            "end": op["outputRange"]["endFrameExclusive"] * seconds_per_frame,
+            "reason": f"overlay:{op['operationId']}",
+        }
+        for op in plan["videoGraph"]["operations"]
+        if op["kind"] == "overlay-video"
+    )
+    return speech, visual
 
 
 def _require_assembly_dependencies(workspace, materialization, dependencies):
@@ -307,6 +457,13 @@ class CutProofQcAdapter:
 
         workspace = request.get("workspace")
         dependencies = request.get("dependencies") or {}
+        materialization = request.get("materialization") or {}
+        native_clock = (
+            materialization.get("kind") == "proof-plan"
+            and materialization.get("checkpoint") != "cut-proof"
+        )
+        speech = []
+        picture = []
         try:
             _require_cut_lineage(
                 workspace,
@@ -317,6 +474,8 @@ class CutProofQcAdapter:
                 probe=probe,
                 code_drawn_environment=request.get("code_drawn_environment"),
             )
+            if native_clock:
+                speech, picture = _native_review_windows(workspace, materialization)
         except (
             OSError,
             ProjectionError,
@@ -340,10 +499,13 @@ class CutProofQcAdapter:
                 }
             )
 
-        required_windows = list(request.get("risk_windows") or [])
-        for window in _join_windows(workspace):
-            if window not in required_windows:
-                required_windows.append(window)
+        transcript_windows = list(request.get("risk_windows") or [])
+        for window in speech if native_clock else _join_windows(workspace):
+            if window not in transcript_windows:
+                transcript_windows.append(window)
+        required_windows = transcript_windows + [
+            window for window in picture if window not in transcript_windows
+        ]
         lineage_findings = [
             item for item in findings if item["classification"] == "lineage"
         ]
@@ -375,6 +537,8 @@ class CutProofQcAdapter:
             "duration": duration,
             "candidate": file_fingerprint(candidate),
             "requiredWindows": required_windows,
+            "requiredTranscriptionWindows": transcript_windows,
+            "nativeProgramClock": native_clock,
             "coverage": {"mode": "full", "windows": required_windows},
             "findings": findings,
             "tool": "avo-cut-qc",

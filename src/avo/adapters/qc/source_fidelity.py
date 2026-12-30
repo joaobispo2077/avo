@@ -104,16 +104,22 @@ def source_fidelity_evidence(
     return result
 
 
-def _native_probe(path: Path, *, count_frames: bool = False) -> dict:
+def _native_probe(
+    path: Path, *, count_frames: bool = False, timeout: float = 120, literal_still=False
+) -> dict:
     command = ["ffprobe", "-v", "error"]
+    if literal_still:
+        from avo.adapters.media.local_source import local_source_arguments
+
+        command.extend(local_source_arguments(path, literal_still=True))
     if count_frames:
-        command.append("-count_frames")
+        command.extend(["-threads", "4", "-count_frames"])
     result = subprocess.run(
         [*command, "-show_streams", "-show_format", "-of", "json", str(path)],
         check=True,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout,
     )
     return json.loads(result.stdout)
 
@@ -193,13 +199,16 @@ def _native_sdr_video(video: dict) -> None:
     _native_sdr_tags(video)
 
 
-def _native_video_sources(segments, generated):
-    pictures = {segment[2] for segment in segments}
+def _native_video_sources(pictures, generated):
     pictures.update(
-        (asset["path"], asset["video"]["index"]) for asset in generated.values()
+        (asset["path"], asset["video"]["index"], False) for asset in generated.values()
     )
-    for path, index in pictures:
-        probe = _native_probe(Path(path))
+    for path, index, still in pictures:
+        probe = (
+            _native_probe(Path(path), literal_still=True)
+            if still
+            else _native_probe(Path(path))
+        )
         video = next(
             item
             for item in probe["streams"]
@@ -208,27 +217,82 @@ def _native_video_sources(segments, generated):
         _native_sdr_video(video)
 
 
+def _placed_graph_contract(execution, spec, fps, rate):
+    from avo.adapters.media import proof_executor as executor
+    from avo.adapters.media import proof_placed as placed
+
+    if rate != 48000:
+        raise RuntimeError("Placed source assembly requires 48000 Hz audio")
+    items, frames = placed._operation(execution)
+    cache = {}
+    admitted = placed._admit_picture(execution, items, frames, fps, cache)
+    placed._admit_precision_picture(execution, admitted, cache, spec, fps)
+    graph = execution["audioGraph"]
+    executor._validate_resampling(graph, graph["nodes"], rate)
+    compiled = placed.validate_proof_audio_mix(
+        graph,
+        source_resolver=lambda node, params: executor._source(
+            params, execution["canonicalInputLock"], cache, audio_node=node
+        ),
+    )
+    if compiled["durationSamples"] != placed._sample_boundary(frames, fps):
+        raise RuntimeError("Placed audio graph contradicts exact program duration")
+    placed._window(execution, frames, fps)
+    pictures = {
+        (source["path"], source["stream"], source["item"]["mediaKind"] == "still")
+        for source in admitted
+        if source["item"]["mediaKind"] != "title"
+    }
+    return frames, pictures
+
+
 def _native_graph_contract(plan, workspace):
     from avo.adapters.media import proof_executor as executor
     from avo.proof_composition import create_generated_asset_validator
 
     execution = {**plan, "window": None}
     spec, fps, rate = executor._output_settings(execution)
-    executor._validate_events(execution)
-    nodes = execution["audioGraph"]["nodes"]
-    by_range = executor._audio_nodes(nodes, rate)
-    executor._validate_resampling(execution["audioGraph"], nodes, rate)
-    trims, encodes = executor._audio_operations(execution["audioGraph"])
     generated = executor._generated_inputs(
         execution, spec, fps, create_generated_asset_validator(workspace)
     )
+    executor._validate_events(execution, generated)
+    if any(op["kind"] == "source-layout" for op in plan["videoGraph"]["operations"]):
+        frames, pictures = _placed_graph_contract(execution, spec, fps, rate)
+    else:
+        frames, pictures = _sequential_graph_contract(execution, generated, fps, rate)
+    executor._proof_overlays(generated, frames)
+    _native_video_sources(pictures, generated)
+    return spec, fps, rate, frames
+
+
+def _sequential_graph_contract(execution, generated, fps, rate):
+    from avo.adapters.media import proof_executor as executor
+    from avo.adapters.media.proof_audio_bridge import prepare_mix
+
+    source_cache = {}
+    lead, _ = prepare_mix(
+        execution,
+        lambda node, params: executor._source(
+            params, execution["canonicalInputLock"], source_cache, audio_node=node
+        ),
+    )
+    audio_graph = lead["audioGraph"]
+    nodes = audio_graph["nodes"]
+    by_range = executor._audio_nodes(nodes, rate)
+    executor._validate_resampling(audio_graph, nodes, rate)
+    trims, encodes = executor._audio_operations(audio_graph)
     frames, segments = executor._segments(
-        execution, by_range, trims, fps, rate, nodes, generated
+        execution,
+        by_range,
+        trims,
+        fps,
+        rate,
+        nodes,
+        generated,
+        **executor._camera_binding_arguments(execution),
     )
     executor._proof_window(execution, frames, encodes, fps, rate)
-    executor._proof_overlays(generated, frames)
-    _native_video_sources(segments, generated)
-    return spec, fps, rate, frames
+    return frames, {(*segment[2], False) for segment in segments}
 
 
 def _native_candidate_streams(probe):
@@ -330,10 +394,11 @@ def _native_fidelity_binding(
     )
     if candidate.get("sha256") != materialization["output"]["sha256"]:
         raise ValueError("Native candidate fingerprint differs from materialization")
-    if materialization.get("producer") != {
-        "name": "avo.ffmpeg-proof-plan",
-        "version": "1",
-    }:
+    producer = materialization.get("producer") or {}
+    if (producer.get("name"), producer.get("version")) != (
+        "avo.ffmpeg-proof-plan",
+        "1",
+    ):
         raise ValueError("Unsupported native materialization producer")
     compiler = ProofPlanCompiler(workspace)
     plan = compiler.load(compiler.path(materialization["proofPlanId"]))
@@ -350,7 +415,9 @@ def _native_fidelity(candidate, materialization, materialization_path, workspace
             candidate, materialization, materialization_path, workspace
         )
         spec, fps, rate, frames = _native_graph_contract(plan, workspace)
-        probe = _native_probe(path, count_frames=True)
+        probe = _native_probe(
+            path, count_frames=True, timeout=max(120, float(frames / fps) * 2 + 30)
+        )
         findings = _native_contract_findings(probe, spec, fps, rate, frames)
         details["nativeBasis"] = {
             "scope": "8-bit-sdr-native",

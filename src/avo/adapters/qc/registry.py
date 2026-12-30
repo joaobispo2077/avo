@@ -312,8 +312,10 @@ class CheckpointQcRegistry:
         workspace = request.get("workspace")
         dependencies = request.get("dependencies") or {}
         evidence = list(base["evidence"])
-        transcription_windows = list(base.get("requiredWindows") or [])
-        required_windows = list(transcription_windows)
+        required_windows = list(base.get("requiredWindows") or [])
+        transcription_windows = list(
+            base.get("requiredTranscriptionWindows", required_windows)
+        )
         for window in self._cue_windows(workspace):
             if window not in required_windows:
                 required_windows.append(window)
